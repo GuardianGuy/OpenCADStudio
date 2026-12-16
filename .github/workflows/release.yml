@@ -73,7 +73,7 @@ jobs:
   build-appimage:
     # `macos`, `windows` and `android` rebuild only that platform of an
     # existing release.
-    if: inputs.target != 'macos' && inputs.target != 'windows' && inputs.target != 'android'
+    if: false
     # x86_64 and ARM64 each build natively; the x86_64 payload also feeds
     # the snap.
     strategy:
@@ -302,9 +302,6 @@ jobs:
           - arch: x86_64
             target: x86_64-pc-windows-msvc
             wix_arch: x64
-          - arch: arm64
-            target: aarch64-pc-windows-msvc
-            wix_arch: arm64
     runs-on: windows-latest
     permissions:
       contents: write
@@ -583,7 +580,7 @@ jobs:
             --clobber --repo $env:GITHUB_REPOSITORY
 
   build-macos:
-    if: (github.event_name == 'release' || inputs.tag != '' || inputs.target == 'all' || inputs.target == 'macos') && inputs.target != 'windows' && inputs.target != 'android'
+    if: false
     # Both builds run on the Apple Silicon runner; Intel is cross-built and
     # checked under Rosetta.
     strategy:
@@ -845,7 +842,7 @@ jobs:
 
   build-android:
     # Every full release carries the APK; single-platform rebuilds skip it.
-    if: inputs.target == '' || inputs.target == 'all' || inputs.target == 'android'
+    if: false
     runs-on: ubuntu-22.04
     permissions:
       contents: write
