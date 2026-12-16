@@ -6,10 +6,10 @@ on:
   workflow_call:
     inputs:
       tag:
-        required: true
+        required: false
         type: string
       commit:
-        required: true
+        required: false
         type: string
       target:
         default: all
