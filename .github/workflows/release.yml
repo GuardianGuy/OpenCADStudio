@@ -292,7 +292,7 @@ jobs:
           release: edge
 
   build-windows:
-    if: (github.event_name == 'release' || inputs.tag != '' || inputs.target == 'all') && inputs.target != 'macos' && inputs.target != 'android'
+    if: true
     # ARM64 is cross-built on the x64 runner, which carries the MSVC ARM64
     # tools, clang and WiX.
     strategy:
