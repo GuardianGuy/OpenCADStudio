@@ -291,6 +291,23 @@ jobs:
           snap: ${{ steps.snap_package.outputs.snap }}
           release: edge
 
+
+
+
+
+
+
+#start of windows build
+
+
+
+
+
+
+
+
+
+
   build-windows:
     if: true
     # ARM64 is cross-built on the x64 runner, which carries the MSVC ARM64
@@ -578,6 +595,27 @@ jobs:
           gh release upload $tag `
             $exe $msi `
             --clobber --repo $env:GITHUB_REPOSITORY
+
+
+
+
+
+
+
+
+
+#end of windows build thing
+
+
+
+
+
+
+
+
+
+
+
 
   build-macos:
     if: false
