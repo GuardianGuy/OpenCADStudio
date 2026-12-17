@@ -1,4 +1,4 @@
-name: Release
+name: Manual Prerelease
 
 on:
   release:
