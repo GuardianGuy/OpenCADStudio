@@ -921,7 +921,7 @@ jobs:
         run: gh release upload "$RELEASE_TAG" "OpenCADStudio-${RELEASE_TAG}-android-arm64.apk" --clobber --repo "$GITHUB_REPOSITORY"
 
   verify:
-    needs: [build-appimage, build-snap, build-windows, build-macos, build-android]
+    needs: build-windows
     # A single-platform rebuild skips the other jobs; the check still covers
     # every asset of the release.
     if: ${{ !cancelled() && !failure() && (github.event_name == 'release' || inputs.tag != '') }}
