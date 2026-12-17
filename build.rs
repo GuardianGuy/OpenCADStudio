@@ -109,9 +109,14 @@ fn main() {
     {
         if Path::new("packaging/windows/AppIcon.ico").exists() {
             println!("cargo:rerun-if-changed=packaging/windows/AppIcon.ico");
+            println!("cargo:rerun-if-env-changed=OCS_PRODUCT_VERSION");
+            let product_version = std::env::var("OCS_PRODUCT_VERSION")
+                .ok()
+                .filter(|v| !v.is_empty())
+                .unwrap_or_else(|| full_version.clone());
             let mut res = winresource::WindowsResource::new();
             res.set_icon("packaging/windows/AppIcon.ico");
-            res.set("ProductVersion", &full_version);
+            res.set("ProductVersion", &product_version);
             res.set("FileVersion", &app_version);
             if let Err(e) = res.compile() {
                 panic!("failed to embed Windows icon: {e}");
