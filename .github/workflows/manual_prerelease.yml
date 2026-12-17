@@ -64,7 +64,7 @@ on:
         type: string
       prerelease:
         description: Uhhhhh put something here so you get a prerelease build number or something...
-        default: '1'
+        default: ''
         type: string
 
 permissions:
@@ -78,6 +78,73 @@ env:
   RUST_MIN_STACK: "67108864"
 
 jobs:
+  prepare-tag:
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: write
+    outputs:
+      tag: ${{ steps.calc.outputs.tag }}
+      prerelease: ${{ steps.calc.outputs.prerelease }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ inputs.commit || github.sha }}
+          fetch-depth: 0
+
+      - name: Calculate base tag and next prerelease number
+        id: calc
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          INPUT_TAG: ${{ inputs.tag || github.event.release.tag_name }}
+          INPUT_PRERELEASE: ${{ inputs.prerelease }}
+        run: |
+          # 1. Determine base tag (use explicit input, or read version from Cargo.toml, or fallback to current ISO year.week)
+          if [ -n "$INPUT_TAG" ]; then
+            BASE_TAG="${INPUT_TAG%%-pr*}"
+            [[ "$BASE_TAG" != v* ]] && BASE_TAG="v$BASE_TAG"
+          else
+            PKG_VER=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["package"]["version"])' 2>/dev/null || true)
+            if [ -n "$PKG_VER" ]; then
+              # Format 2026.51.0 -> v2026.51 (matching build.rs)
+              BASE_TAG=$(python3 -c '
+          p = "'"$PKG_VER"'".split(".")
+          if len(p) == 3 and p[0].startswith("20"):
+              w = int(p[1])
+              print(f"v{p[0]}.{w:02d}" if p[2] == "0" else f"v{p[0]}.{w:02d}.{p[2]}")
+          else:
+              print("v" + "'"$PKG_VER"'")
+          ')
+            else
+              BASE_TAG="v$(date -u +%G.%V)"
+            fi
+          fi
+
+          # 2. Auto-increment prerelease number from existing GitHub Releases if not explicitly overridden
+          if [ -n "$INPUT_PRERELEASE" ]; then
+            NEXT_PR="$INPUT_PRERELEASE"
+          else
+            MAX_PR=$(gh release list --repo "$GITHUB_REPOSITORY" --limit 100 --json tagName \
+              --jq "[.[].tagName | select(startswith(\"${BASE_TAG}-pr\")) | ltrimstr(\"${BASE_TAG}-pr\") | tonumber] | max // 0")
+            NEXT_PR=$((MAX_PR + 1))
+          fi
+
+          FULL_TAG="${BASE_TAG}-pr${NEXT_PR}"
+          echo "Resolved release tag: $FULL_TAG"
+
+          # 3. Create the GitHub Release if it does not exist yet
+          if ! gh release view "$FULL_TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release create "$FULL_TAG" \
+              --prerelease \
+              --title "$FULL_TAG" \
+              --notes "Automated prerelease build for commit $GITHUB_SHA" \
+              --target "$GITHUB_SHA" \
+              --repo "$GITHUB_REPOSITORY"
+          fi
+
+          echo "tag=$FULL_TAG" >> "$GITHUB_OUTPUT"
+          echo "prerelease=$NEXT_PR" >> "$GITHUB_OUTPUT"
+
   build-appimage:
     # `macos`, `windows` and `android` rebuild only that platform of an
     # existing release.
@@ -317,6 +384,7 @@ jobs:
 
 
   build-windows:
+    needs: prepare-tag
     if: true
     # ARM64 is cross-built on the x64 runner, which carries the MSVC ARM64
     # tools, clang and WiX.
@@ -333,6 +401,8 @@ jobs:
     # Step-level `if:` cannot read the `secrets` context, so the signing
     # waterfall is driven by these boolean mirrors of the credential secrets.
     env:
+      RELEASE_TAG: ${{ needs.prepare-tag.outputs.tag }}
+      PRERELEASE_TAG: ${{ needs.prepare-tag.outputs.prerelease }}
       AZURE_SIGNING_CONFIGURED: ${{ secrets.AZURE_TRUSTED_SIGNING_ACCOUNT_NAME != '' }}
       PFX_CONFIGURED: ${{ secrets.WINDOWS_PFX_BASE64 != '' }}
 
@@ -340,7 +410,7 @@ jobs:
       - name: Checkout
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
-          ref: ${{ inputs.commit || inputs.tag || github.sha }}
+          ref: ${{ inputs.commit || github.sha }}
           # Full history so build.rs can measure the distance from the
           # release tag; a shallow clone would label the build `+g<hash>`.
           fetch-depth: 0
@@ -349,10 +419,11 @@ jobs:
         id: version
         shell: bash
         run: |
-          if [ -n "$RELEASE_TAG" ]; then
-            git merge-base --is-ancestor "$RELEASE_TAG" HEAD
+          BASE_TAG="${RELEASE_TAG%%-pr*}"
+          if git rev-parse "$BASE_TAG" >/dev/null 2>&1; then
+            git merge-base --is-ancestor "$BASE_TAG" HEAD
           fi
-          python3 scripts/release.py versions --tag "$RELEASE_TAG"
+          python3 scripts/release.py versions --tag "$BASE_TAG"
 
       - name: Install Rust
         uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
@@ -393,7 +464,7 @@ jobs:
         shell: bash
         env:
           TARGET: ${{ matrix.target }}
-          OCS_PRODUCT_VERSION: ${{ env.RELEASE_TAG != '' && format('{0}-pr{1}', env.RELEASE_TAG, env.PRERELEASE_TAG) || '' }}
+          OCS_PRODUCT_VERSION: ${{ env.RELEASE_TAG }}
         run: |
           cargo build --locked --release --target "$TARGET"
           cargo build --locked --release --target "$TARGET" -p dwg-thumbnailer-win
@@ -604,10 +675,9 @@ jobs:
           ARCH: ${{ matrix.arch }}
         run: |
           $tag = $env:RELEASE_TAG
-          $prtag = "pr" + $env:PRERELEASE_TAG
           $arch = $env:ARCH
-          $exe = "OpenCADStudio-$tag-$prtag-windows-$arch-portable.exe"
-          $msi = "OpenCADStudio-$tag-$prtag-windows-$arch-installer.msi"
+          $exe = "OpenCADStudio-$tag-windows-$arch-portable.exe"
+          $msi = "OpenCADStudio-$tag-windows-$arch-installer.msi"
           Move-Item target\release\OpenCADStudio.exe $exe
           Move-Item OpenCADStudio.msi $msi
           gh release view $tag --repo $env:GITHUB_REPOSITORY 2>$null
@@ -981,7 +1051,7 @@ jobs:
         run: gh release upload "$RELEASE_TAG" "OpenCADStudio-${RELEASE_TAG}-android-arm64.apk" --clobber --repo "$GITHUB_REPOSITORY"
 
   verify:
-    needs: build-windows
+    needs: [prepare-tag, build-windows]
     # A single-platform rebuild skips the other jobs; the check still covers
     # every asset of the release.
     if: ${{ !cancelled() && !failure() && (github.event_name == 'release' || inputs.tag != '') }}
@@ -995,4 +1065,5 @@ jobs:
       - name: Verify native release assets and notes
         env:
           GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ needs.prepare-tag.outputs.tag }}
         run: python3 scripts/release.py verify-native --tag "$RELEASE_TAG"
