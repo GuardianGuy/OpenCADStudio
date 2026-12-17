@@ -102,7 +102,7 @@ jobs:
       - name: Checkout
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
-          ref: ${{ inputs.commit || inputs.tag || github.sha }}
+          ref: ${{ inputs.commit || github.sha }}
           # Full history so build.rs can measure the distance from the
           # release tag; a shallow clone would label the build `+g<hash>`.
           fetch-depth: 0
@@ -610,6 +610,10 @@ jobs:
           $msi = "OpenCADStudio-$tag-$prtag-windows-$arch-installer.msi"
           Move-Item target\release\OpenCADStudio.exe $exe
           Move-Item OpenCADStudio.msi $msi
+          gh release view $tag --repo $env:GITHUB_REPOSITORY 2>$null
+          if ($LASTEXITCODE -ne 0) {
+            gh release create $tag --prerelease --title "$tag-$prtag" --notes "Automated prerelease build with new stuff or something" --target $env:GITHUB_SHA --repo $env:GITHUB_REPOSITORY
+          }
           gh release upload $tag `
             $exe $msi `
             --clobber --repo $env:GITHUB_REPOSITORY
