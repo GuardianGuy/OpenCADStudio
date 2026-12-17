@@ -381,10 +381,19 @@ jobs:
             -define icon:auto-resize=16,24,32,48,64,128,256 `
             packaging/windows/dxf.ico
 
+      # - name: Set good productversion
+      #   if: env.RELEASE_TAG != ''
+      #   shell: pwsh
+      #   run: |
+      #     $cleanTag = $env:RELEASE_TAG -replace '^v', ''
+      #     $fullVersion = if ($env:PRERELEASE_TAG) { "$cleanTag-pr$($env:PRERELEASE_TAG)" } else { $cleanTag }
+      #     (Get-Content Cargo.toml) -replace '^version = ".*"', "version = `"$fullVersion`"" | Set-Content Cargo.toml
+
       - name: Build
         shell: bash
         env:
           TARGET: ${{ matrix.target }}
+          OCS_PRODUCT_VERSION: ${{ env.RELEASE_TAG != '' && format('{0}-pr{1}', env.RELEASE_TAG, env.PRERELEASE_TAG) || '' }}
         run: |
           cargo build --locked --release --target "$TARGET"
           cargo build --locked --release --target "$TARGET" -p dwg-thumbnailer-win
