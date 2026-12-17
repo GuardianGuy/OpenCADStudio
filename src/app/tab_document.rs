@@ -153,6 +153,7 @@ pub(super) struct DocumentTab {
     pub(super) id: u64,
     pub(super) scene: Box<Scene>,
     pub(super) table_grip: Option<super::visibility::TableGrip>,
+    pub(super) lookup_grip: Option<super::visibility::TableGrip>,
     pub(super) current_path: Option<PathBuf>,
     /// Persistent native edit lease for the drawing currently at
     /// `current_path`. The sidecar portion survives atomic file replacement.
@@ -398,6 +399,8 @@ pub(super) struct DocumentTab {
     /// Load-time mtimes per reference key (Task 8b). Written on every
     /// palette refresh; `Stale` is detectable from the second refresh on.
     pub(super) xref_stat_cache: crate::io::xref_model::RefStatCache,
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) ifc_reload_cache: crate::io::xref::ifc_slice::continuity::reuse::ReloadCache,
     /// References already reported as changed on disk (XREFNOTIFY), until
     /// they are current again.
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
@@ -1008,6 +1011,7 @@ impl DocumentTab {
             action_bars: Default::default(),
             visibility_grip: None,
             table_grip: None,
+            lookup_grip: None,
             wireframe: false,
             render_mode: document::entities::ViewportRenderMode::Wireframe2D,
             visual_style: "Wireframe 2D".into(),
@@ -1044,6 +1048,8 @@ impl DocumentTab {
             xref_unloaded: crate::io::xref_model::UnloadSet::default(),
             xref_relative_on_save: rustc_hash::FxHashSet::default(),
             xref_stat_cache: crate::io::xref_model::RefStatCache::default(),
+            #[cfg(not(target_arch = "wasm32"))]
+            ifc_reload_cache: Default::default(),
             xref_notified: rustc_hash::FxHashSet::default(),
             xref_missing: 0,
             xref_report: Vec::new(),
@@ -1089,6 +1095,11 @@ impl DocumentTab {
         crate::modules::annotate::text::forget_place_of(self.id);
         // So is the viewport VPMAX maximized in it.
         self.vpmax_state = None;
+        // The 2D locks and the plan views they remember belonged to it too.
+        self.plan_lock = Default::default();
+        for tile in self.scene.view_state.model_tiles.borrow_mut().iter_mut() {
+            tile.plan_lock = Default::default();
+        }
         self.document_generation = self.document_generation.wrapping_add(1);
         self.ifccad_session = ifccad_session;
         self.document_opened_pending = true;

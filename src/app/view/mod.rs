@@ -1351,7 +1351,7 @@ impl OpenCADStudio {
             let t_params = crate::perf::enabled().then(iced::time::Instant::now);
             let grid: Vec<crate::ui::overlay::GridParams> = views
                 .into_iter()
-                .map(|(bounds, cam, handle)| {
+                .map(|(bounds, cam, handle, spacing)| {
                     let (origin, mut axes): (glam::DVec3, _) = if is_paper {
                         match tab.ucs_from_viewport(handle) {
                             Some(u) => {
@@ -1381,8 +1381,8 @@ impl OpenCADStudio {
                     // (hardcoded 1.0 base). It now resizes from the DSettings
                     // grid spacing, and honors "Display grid beyond Limits".
                     let (step_x, step_y) = crate::ui::overlay::compute_grid_steps(
-                        self.prefs.grid_spacing_x,
-                        self.prefs.grid_spacing_y,
+                        spacing.grid[0] as f32,
+                        spacing.grid[1] as f32,
                         cam.distance,
                         cam.fov_y,
                         bounds,
@@ -1399,7 +1399,7 @@ impl OpenCADStudio {
                         bounds,
                         step_x,
                         step_y,
-                        major_every: self.prefs.grid_major_every,
+                        major_every: spacing.major_every,
                         origin,
                         axes,
                         limits,
@@ -3199,12 +3199,12 @@ bg={bg_ms:.1}ms n={view_count}"
                 // Cube hit area + nav controls (home / roll / nudge) as one layer.
                 if whole_canvas {
                     viewport_stack = viewport_stack.push(viewcube::top_right_layer(
-                        viewcube_nav_controls(None, Some(self.prefs.plan_lock)),
+                        viewcube_nav_controls(None, Some(self.plan_lock_on(i))),
                         controls_pad,
                     ));
                 } else {
                     let controls =
-                        iced::widget::pin(viewcube_nav_controls(None, Some(self.prefs.plan_lock)))
+                        iced::widget::pin(viewcube_nav_controls(None, Some(self.plan_lock_on(i))))
                             .position(iced::Point::new(cube_x, cube_y));
                     viewport_stack = viewport_stack.push(controls);
                 }
@@ -4419,16 +4419,18 @@ bg={bg_ms:.1}ms n={view_count}"
                         &self.gpu.gpu_status,
                         (self.space_mouse.spacemouse.visible()
                             || self.prefs.spacemouse.mode
-                                != crate::input::spacemouse::NavigationMode::Auto)
-                            .then(|| {
-                                crate::ui::statusbar::spacemouse::view(
-                                    self.prefs.spacemouse,
-                                    self.space_mouse.spacemouse.status(),
-                                    self.space_mouse.spacemouse_paused,
-                                    self.spacemouse_label(),
-                                    self.spacemouse_sheet(),
-                                )
-                            }),
+                                != crate::input::spacemouse::NavigationMode::default())
+                        .then(|| {
+                            crate::ui::statusbar::spacemouse::view(
+                                self.prefs.spacemouse,
+                                self.space_mouse.spacemouse.status(),
+                                self.space_mouse.spacemouse_paused,
+                                self.spacemouse_label(),
+                                self.spacemouse_mode(),
+                                self.spacemouse_sheet(),
+                                self.plan_locked(self.active_tab),
+                            )
+                        }),
                     )
                 })
             };
@@ -5684,18 +5686,23 @@ pub(super) fn doc_tab_bar<'a>(
         // workspace (`dock_workspace_size`). Tabs past the end scroll
         // sideways and are all listed in the ☰ menu; a right-click on the
         // bar outside a tab opens that menu at the pointer.
-        let strip = ContextMenu::new(
-            scrollable(tabs_row)
-                .direction(iced::widget::scrollable::Direction::Horizontal(
-                    iced::widget::scrollable::Scrollbar::new()
-                        .width(0.0)
-                        .scroller_width(0.0),
-                ))
+        // The bar's menu lies under the tabs: a right-click on a tab is taken
+        // by the tab and opens only the tab's own menu.
+        let empty = ContextMenu::new(
+            container(Space::new())
                 .width(Fill)
                 .height(iced::Length::Fixed(km::TAB_H)),
             move || menu::view(doc_tab_menu_items(tabs, active_tab, above_docks)),
         );
-        row![strip, menu_btn].align_y(iced::alignment::Vertical::Top)
+        let strip = scrollable(tabs_row)
+            .direction(iced::widget::scrollable::Direction::Horizontal(
+                iced::widget::scrollable::Scrollbar::new()
+                    .width(0.0)
+                    .scroller_width(0.0),
+            ))
+            .width(Fill)
+            .height(iced::Length::Fixed(km::TAB_H));
+        row![stack![empty, strip], menu_btn].align_y(iced::alignment::Vertical::Top)
     };
     column![
         container(bar)
@@ -7182,6 +7189,7 @@ mod tests {
             header: "Distance1".into(),
             rows: vec!["5.0000".into(), "25.0000".into()],
             current: Some(1),
+            lookup: false,
         };
         let tall = crate::app::visibility::TablePopup {
             insert_handle: document::Handle::new(1),
@@ -7190,6 +7198,7 @@ mod tests {
                 .map(|row| format!("{row}: 5.0000, 25.0000"))
                 .collect(),
             current: Some(7),
+            lookup: false,
         };
         for (popup, anchor, on_the_right) in [
             (&short, iced::Point::new(60.0, 300.0), true),

@@ -68,6 +68,8 @@ mod ucsicon_roundtrip_tests;
 #[cfg(test)]
 mod attribute_over_wipeout_tests;
 #[cfg(test)]
+mod sheet_frozen_layer_tests;
+#[cfg(test)]
 mod block_solid_fill_tests;
 mod boundary;
 mod camera_ops;
@@ -171,15 +173,23 @@ mod base_walk_tests;
 #[cfg(test)]
 mod shared_overlay_tests;
 #[cfg(test)]
+mod frozen_view_text_tests;
+#[cfg(test)]
 mod frozen_fill_tests;
 #[cfg(test)]
+mod frozen_view_placements_tests;
+#[cfg(test)]
 mod layout_switch_reuse_tests;
+#[cfg(test)]
+mod block_walk_tests;
 #[cfg(test)]
 mod layout_frame_wires_tests;
 #[cfg(test)]
 mod layout_saved_without_sheet_tests;
 #[cfg(test)]
 mod paper_sheet_depth_tests;
+#[cfg(test)]
+mod hatch_elevation_depth_tests;
 #[cfg(test)]
 mod viewport_depth_tests;
 pub mod viewport_dimension_pick;
@@ -1176,6 +1186,13 @@ impl RenderHandles<'_> {
     }
 }
 
+/// A Civil 3D object: drawn from its record, its markers and labels are
+/// sized by the current annotation scale, so a new scale redraws it.
+fn civil_follows_annotation_scale(entity: &EntityType) -> bool {
+    matches!(entity, EntityType::Extended(x)
+        if matches!(&x.data, document::entities::ExtendedEntityData::Arch(data) if data.civil_kind().is_some()))
+}
+
 #[derive(Default)]
 #[cfg_attr(test, derive(PartialEq))]
 struct SceneDependencyIndex {
@@ -1341,6 +1358,7 @@ pub use pipeline::viewcube::{
 };
 pub use view::camera::Camera;
 pub use view::camera::Projection;
+pub use view_spacing::ViewSpacing;
 
 use crate::entities::transform::EntityTransform;
 use document::entities::{Block, BlockEnd, Insert as DxfInsert};
@@ -2219,6 +2237,9 @@ struct PaperSheetRenderCache {
     /// together they decide which annotative fills the sheet shows.
     annotation_scale: Option<Handle>,
     annotation_all_visible: bool,
+    /// The layers the sheet viewport freezes (`Scene::sheet_frozen_layers`),
+    /// as their signature.
+    sheet_frozen: u64,
     hatches: Arc<Vec<HatchModel>>,
     /// The block references that placed fills in `hatches`: one repointed to
     /// a block without fills (BLOCKREPLACE) still changes them.
@@ -2949,6 +2970,8 @@ pub struct ViewportInstance {
     /// grid overlay enumerates the exact same sub-views (tile or floating
     /// viewport) the renderer does, instead of a parallel copy.
     pub grid_on: bool,
+    /// This view's own snap and grid spacing, so each view draws its grid.
+    pub spacing: ViewSpacing,
     /// `true` for the full-canvas paper "sheet" viewport — the layout's own
     /// view (paper-space entities, top-locked), the paper equivalent of the
     /// Model view. Floating content viewports overlay it.
@@ -2975,6 +2998,24 @@ pub struct ModelTile {
     /// grid/snap toggles. (#121)
     pub grid_on: bool,
     pub snap_on: bool,
+    /// Snap and grid spacing for this viewport alone, in the same VPort entry.
+    pub spacing: ViewSpacing,
+    /// The 2D lock of this viewport alone. The file does not store it.
+    pub plan_lock: PlanLock,
+}
+
+/// The 2D lock (PLANLOCK) of one Model pane. The app applies it.
+#[derive(Clone, Default)]
+pub struct PlanLock {
+    /// `None` until the app gives the pane its start state.
+    pub on: Option<bool>,
+    /// The last view seen on the drafting plane: put back when a command
+    /// tilts it.
+    pub plan_view: Option<Camera>,
+    /// "Allow once": the view may leave the plane until it is back on it.
+    pub allowed: bool,
+    /// The camera generation the lock last checked.
+    pub seen: u64,
 }
 
 #[derive(Clone)]
@@ -4266,6 +4307,8 @@ impl ViewState {
                 render_mode: document::entities::ViewportRenderMode::Wireframe2D,
                 grid_on: false,
                 snap_on: false,
+                spacing: ViewSpacing::default(),
+                plan_lock: PlanLock::default(),
             }]),
             active_model_tile: std::cell::Cell::new(0),
             // One pane mapped to tile 0 — matches the single default tile above.
@@ -5387,6 +5430,11 @@ impl Scene {
         // none, every viewport scale shares one cache instead of rebuilding
         // all definitions per scale (~120 ms each new MVIEW scale).
         let annotation_scale_handle = annotation_scale_handle.filter(|_| self.blocks_hold_annotative());
+        // Showing every annotative object or not (on in Model, off on a sheet
+        // by default) reaches a definition the same way: with none, Model and
+        // the sheets share one cache instead of rebuilding every definition
+        // on the first switch between them.
+        let all_visible = all_visible || !self.blocks_hold_annotative();
         let bg = self.current_bg();
         // Everything but the scale: caches of one family differ only in their
         // annotative members.
@@ -6371,6 +6419,7 @@ impl Scene {
 }
 
 mod scale_list;
+mod view_spacing;
 
 impl Scene {
     /// True when a top-level entity must be omitted for a session-only object
@@ -7586,7 +7635,9 @@ impl Scene {
         }
         let layout_block = self.current_layout_block_handle();
         let scale = self.session.paper_annotation_scale_handle();
-        let base = self.resident_wires_for(&self.view_spec(layout_block, None, scale, None, None));
+        let frozen = self.sheet_frozen_layers();
+        let base =
+            self.resident_wires_for(&self.view_spec(layout_block, None, scale, frozen.as_ref(), None));
         let mut wires = (*base).clone();
         // The overall "sheet" viewport now IS the paper view itself, so its own
         // border rectangle must not be drawn as an entity on the sheet.
@@ -8754,9 +8805,10 @@ impl Scene {
         } else {
             self.session.paper_annotation_scale_handle()
         };
+        let frozen = self.sheet_frozen_layers();
         self.placed_images(
             self.current_layout_block_handle(),
-            None,
+            frozen.as_ref(),
             scale,
             self.annotation_all_visible(),
             None,
@@ -8923,7 +8975,12 @@ impl Scene {
                     return false;
                 }
                 if context.is_instanced() {
-                    return true;
+                    return render_graph::member_leads_to_kind(
+                        &self.session.document,
+                        entity,
+                        &mut image_block_memo,
+                        &is_image,
+                    );
                 }
                 if self.entity_temporarily_hidden(entity.common().handle)
                     || (plotting
@@ -9054,9 +9111,10 @@ impl Scene {
     /// paper sheet (mirrors `paper_canvas_hatches`).
     pub fn paper_sheet_images(&self) -> Arc<Vec<ImageModel>> {
         let layout_block = self.current_layout_block_handle();
+        let frozen = self.sheet_frozen_layers();
         Arc::new(self.image_models(
             layout_block,
-            None,
+            frozen.as_ref(),
             self.session.paper_annotation_scale_handle(),
             self.annotation_all_visible(),
             None,
@@ -10657,7 +10715,13 @@ impl Scene {
             self.render_scene_root(layout_block),
             |entity, context| {
                 if context.is_instanced() {
-                    return true;
+                    return self.models.block_meshes.contains_key(&entity.common().handle)
+                        || render_graph::member_leads_to_kind(
+                            &self.session.document,
+                            entity,
+                            &mut mesh_block_memo,
+                            &render_graph::draws_through_mesh_cache,
+                        );
                 }
                 let handle = entity.common().handle;
                 if self.entity_temporarily_hidden(handle) {
@@ -12269,6 +12333,67 @@ impl Scene {
         }
     }
 
+    /// Takes the parked memo as the live one, none being live, when it was
+    /// parked under background `bg` and the journal can bring it up to date.
+    /// Returns the guard parts it stands at.
+    fn adopt_parked_memo(&self, bg: u64) -> Option<(u64, u64, u64)> {
+        let t = &self.tessellation;
+        let parked = t.parked_resident_memo.borrow_mut().take()?;
+        if parked.parts.2 != bg || parked.drops != t.resident_memo_drops.get() {
+            *t.parked_resident_memo.borrow_mut() = Some(parked);
+            return None;
+        }
+        let changes = if parked.epoch == self.epochs.geometry_epoch {
+            Vec::new()
+        } else {
+            match self.replay_since(parked.epoch) {
+                Some(changes) => changes,
+                None => {
+                    *t.parked_resident_memo.borrow_mut() = Some(parked);
+                    return None;
+                }
+            }
+        };
+        Some(self.install_unparked_memo(*parked, &changes))
+    }
+
+    /// Makes `parked` the live memo, less the runs `changes` and the dirty
+    /// dependants reach. Returns the guard parts it stands at.
+    fn install_unparked_memo(
+        &self,
+        mut parked: ParkedMemo,
+        changes: &[(Handle, ChangeKind)],
+    ) -> (u64, u64, u64) {
+        let t = &self.tessellation;
+        for (handle, _) in changes {
+            parked.memo.remove(handle);
+        }
+        for handle in self.caches.dependency_dirty.borrow().iter() {
+            parked.memo.remove(handle);
+        }
+        // `InSet` runs are read back only from the content they were parked
+        // over: a set patched since may have moved them.
+        let current_gen = t
+            .resident_wire_sets
+            .try_borrow()
+            .ok()
+            .and_then(|sets| backing_gen(&sets, &parked.backing));
+        if parked.backing_gen.is_none() || current_gen != parked.backing_gen {
+            parked.backing = MemoBacking::default();
+        }
+        crate::perf_record!(
+            "[perf] memo-unpark runs={} changes={} backing={}",
+            parked.memo.len(),
+            changes.len(),
+            parked.backing.set.strong_count() > 0
+        );
+        *t.resident_tess_memo.borrow_mut() = parked.memo;
+        *t.resident_memo_backing.borrow_mut() = parked.backing;
+        t.resident_tess_atlas.set(parked.atlas);
+        t.resident_tess_complex_lt.set(parked.complex_lt);
+        parked.parts
+    }
+
     /// The background a resident build tessellates under moved: park the live
     /// memo, and take back the one parked under the new background when the
     /// journal can still bring it up to date. Returns the guard parts the live
@@ -12307,34 +12432,11 @@ impl Scene {
             epoch: self.epochs.geometry_epoch,
             drops,
         };
+        drop(sets);
         let parts = match unparked {
-            Some((mut parked, changes)) => {
-                for (handle, _) in &changes {
-                    parked.memo.remove(handle);
-                }
-                for handle in self.caches.dependency_dirty.borrow().iter() {
-                    parked.memo.remove(handle);
-                }
-                // `InSet` runs are read back only from the content they were
-                // parked over: a set patched since may have moved them.
-                if parked.backing_gen.is_none() || gen_of(&parked.backing) != parked.backing_gen {
-                    parked.backing = MemoBacking::default();
-                }
-                crate::perf_record!(
-                    "[perf] memo-unpark runs={} changes={} backing={}",
-                    parked.memo.len(),
-                    changes.len(),
-                    parked.backing.set.strong_count() > 0
-                );
-                *t.resident_tess_memo.borrow_mut() = parked.memo;
-                *t.resident_memo_backing.borrow_mut() = parked.backing;
-                t.resident_tess_atlas.set(parked.atlas);
-                t.resident_tess_complex_lt.set(parked.complex_lt);
-                parked.parts
-            }
+            Some((parked, changes)) => self.install_unparked_memo(*parked, &changes),
             None => current,
         };
-        drop(sets);
         *t.parked_resident_memo.borrow_mut() = Some(Box::new(live));
         parts
     }
@@ -12400,6 +12502,7 @@ impl Scene {
                     | EntityType::Hatch(_)
                     | EntityType::MLine(_)
             ) || crate::scene::annotative::is_annotative(document, entity)
+                || civil_follows_annotation_scale(entity)
             {
                 return false;
             }
@@ -14301,6 +14404,11 @@ impl Scene {
                 };
                 if let Some(current) = previous.filter(|previous| resident && previous.2 != parts.2) {
                     previous = Some(self.swap_resident_memo_for_bg(parts.2, current));
+                } else if resident && previous.is_none() && memo_cell.borrow().is_empty() {
+                    // Nothing live: an open that drew the sheets on a worker
+                    // parked the memo of the model they show. Model's first
+                    // build starts from it instead of every entity.
+                    previous = self.adopt_parked_memo(parts.2);
                 }
                 match previous {
                     Some(previous) if previous.0 == parts.0 => {
@@ -15311,7 +15419,10 @@ vis_a[layer={:.1} hidden={:.1} invis={:.1} walk={:.1} block={:.1} full={:.1}]",
             let annotative = (!hatch && crate::scene::annotative::is_annotative(&self.session.document, entity))
                 || matches!(entity, EntityType::Insert(insert)
                     if crate::scene::annotative::block_is_annotative(&self.session.document, &insert.block_name));
-            let wires_follow_scale = complex_linetype || complex_mline || annotative;
+            // A civil object rebuilt from its record sizes its markers and
+            // labels by the current annotation scale (#5112).
+            let civil = civil_follows_annotation_scale(entity);
+            let wires_follow_scale = complex_linetype || complex_mline || annotative || civil;
             if wires_follow_scale || hatch {
                 render_handles.extend_into(&mut index.annotation_geometry, common.handle);
             }
@@ -15322,6 +15433,7 @@ vis_a[layer={:.1} hidden={:.1} invis={:.1} walk={:.1} block={:.1} full={:.1}]",
                 let walked_only = complex_linetype
                     && !complex_mline
                     && !annotative
+                    && !civil
                     && matches!(render_handles, RenderHandles::Block(_))
                     && cache::block_cache::linetype_follows_path(entity);
                 if !walked_only {

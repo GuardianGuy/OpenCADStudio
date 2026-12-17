@@ -3083,14 +3083,24 @@ analytic={:.1} regular={:.1} blocks={:.1}",
         self.gpu_point_clouds.set_view(queue, light, clip);
     }
 
-    /// Draw the text `owner` uploaded: the same document text and block text
-    /// in another viewport, so the vertex buffers and the glyph atlas are
-    /// shared instead of uploaded once per viewport.
-    pub(in crate::scene) fn share_text_from(&mut self, owner: &Pipeline) {
-        self.text_atlas_gpu = owner.text_atlas_gpu.clone();
-        self.text_atlas_revision = owner.text_atlas_revision;
-        self.text_gpu = owner.text_gpu.clone();
-        self.block_text_gpu = owner.block_text_gpu.clone();
+    /// The text this slot draws, for another slot showing the same document
+    /// text and block text to draw as well (see [`Self::share_text`]).
+    pub(in crate::scene) fn text_buffers(&self) -> SharedText {
+        SharedText {
+            atlas: self.text_atlas_gpu.clone(),
+            atlas_revision: self.text_atlas_revision,
+            text: self.text_gpu.clone(),
+            block_text: self.block_text_gpu.clone(),
+        }
+    }
+
+    /// Draw the text another slot uploaded, so the vertex buffers and the
+    /// glyph atlas are shared instead of uploaded once per viewport.
+    pub(in crate::scene) fn share_text(&mut self, shared: SharedText) {
+        self.text_atlas_gpu = shared.atlas;
+        self.text_atlas_revision = shared.atlas_revision;
+        self.text_gpu = shared.text;
+        self.block_text_gpu = shared.block_text;
     }
 
     /// (Re)build the GPU glyph atlas from the shared CPU atlas when it changed
@@ -3119,12 +3129,16 @@ analytic={:.1} regular={:.1} blocks={:.1}",
     /// Upload the frame's SDF text-quad vertices, and (re)build the GPU glyph
     /// atlas from the shared CPU atlas when it grew (new glyphs baked by the
     /// text collector). `verts` empty (flag off) leaves nothing to draw.
+    ///
+    /// `hidden`: objects of `wires` whose block text is not drawn (those a
+    /// viewport freezing layers hides of the shared base).
     pub fn upload_text(
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         verts: &[text_gpu::TextVertex],
         wires: &[WireModel],
+        hidden: Option<&rustc_hash::FxHashSet<document::Handle>>,
         depth_map: &rustc_hash::FxHashMap<u64, [f32; 2]>,
     ) {
         let perf_started = crate::perf::enabled().then(iced::time::Instant::now);
@@ -3132,7 +3146,19 @@ analytic={:.1} regular={:.1} blocks={:.1}",
         let atlas_ms = perf_started.map(|started| started.elapsed().as_secs_f64() * 1000.0);
         self.text_gpu = text_gpu::upload_vertices(device, queue, verts);
         let plain_ms = perf_started.map(|started| started.elapsed().as_secs_f64() * 1000.0);
-        self.block_text_gpu = text_gpu::upload_block_vertices(device, queue, wires, depth_map);
+        self.block_text_gpu = match hidden {
+            Some(hidden) => {
+                let shown: Vec<&WireModel> = wires
+                    .iter()
+                    .filter(|wire| {
+                        crate::scene::Scene::handle_from_wire_name(&wire.name)
+                            .is_none_or(|handle| !hidden.contains(&handle))
+                    })
+                    .collect();
+                text_gpu::upload_block_vertex_refs(device, queue, &shown, depth_map, None)
+            }
+            None => text_gpu::upload_block_vertices(device, queue, wires, depth_map),
+        };
         if let Some(started) = perf_started {
             let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
             if elapsed_ms >= 1.0 {
@@ -5600,6 +5626,16 @@ fn aabb_below_pixel(
     (max_px - min_px).max(max_py - min_py) < threshold_px
 }
 
+/// The text buffers one slot draws, shared with another slot showing the
+/// same text (see [`Pipeline::text_buffers`]).
+#[derive(Clone)]
+pub(in crate::scene) struct SharedText {
+    atlas: Option<std::sync::Arc<text_gpu::TextAtlasGpu>>,
+    atlas_revision: u64,
+    text: Vec<text_gpu::TextGpu>,
+    block_text: Vec<text_gpu::BlockTextGpu>,
+}
+
 /// Logical sizes of live resources held by viewport slots and shared caches.
 /// Shared handles count once. Excludes driver heaps/alignment, staging, iced
 /// and ViewCube resources; Depth24Plus storage is estimated at 4 bytes/texel.
@@ -5883,6 +5919,7 @@ impl MultiPipeline {
         self.shared_overlays.clear();
         self.text_atlas = None;
         self.analytic_base = None;
+        self.hidden_placements.clear();
         self.mesh_batch_cache.clear();
         self.block_geometry.clear();
         for inner in &mut self.inners {
@@ -5950,6 +5987,7 @@ impl MultiPipeline {
             .retain(|_, entry| std::sync::Arc::strong_count(&entry.1) > 1);
         self.block_geometry.clear();
         self.prune_shared_overlays();
+        self.hidden_placements.retain(|_, copy| copy.upgrade().is_some());
         if self.inners.iter().all(|inner| inner.slot_id == u64::MAX) {
             self.analytic_base = None;
         }
@@ -6419,6 +6457,11 @@ pub struct MultiPipeline {
     /// placements, keyed like a slot's `analytic_key`: views freezing layers
     /// each draw a copy of the placements (`Pipeline::hide_analytic`).
     pub(in crate::scene) analytic_base: Option<(u64, AnalyticCopy)>,
+    /// Those copies, keyed like a slot's `analytic_key`: one copy depends only
+    /// on the base and the objects hidden, so views hiding the same objects
+    /// draw the copy the first of them made, whatever their scale. Only the
+    /// slots drawing a copy keep it.
+    pub(in crate::scene) hidden_placements: rustc_hash::FxHashMap<u64, HiddenPlacements>,
     /// The glyph atlas every slot draws text with, and the revision of the
     /// CPU atlas it holds (`share_text_atlas`).
     pub(in crate::scene) text_atlas: Option<(u64, std::sync::Arc<text_gpu::TextAtlasGpu>)>,
@@ -6629,6 +6672,50 @@ struct AnalyticSource<'a> {
     depth_generation: u64,
     contributors: &'a wire_arena::ContributorSet,
     partition_depth_generation: u64,
+}
+
+/// A view's copy of the base's block, circle and ellipse placements with the
+/// objects it hides left out, held weakly by the pipeline for the other views
+/// hiding the same objects (`MultiPipeline::hidden_placements`).
+pub(in crate::scene) struct HiddenPlacements {
+    blocks: std::sync::Weak<Vec<BlockWireGpu>>,
+    circles: std::sync::Weak<Vec<CircleGpu>>,
+    ellipses: std::sync::Weak<Vec<EllipseGpu>>,
+    contributors: wire_arena::ContributorSet,
+    partition_depth_generation: u64,
+}
+
+impl HiddenPlacements {
+    /// The copy `slot` draws.
+    pub(in crate::scene) fn of(slot: &Pipeline) -> Self {
+        Self {
+            blocks: std::sync::Arc::downgrade(&slot.gpu_block_wires),
+            circles: std::sync::Arc::downgrade(&slot.gpu_circles),
+            ellipses: std::sync::Arc::downgrade(&slot.gpu_ellipses),
+            contributors: slot.partition_contributors.clone(),
+            partition_depth_generation: slot.partition_depth_generation,
+        }
+    }
+
+    /// The copy while a slot still draws it.
+    #[allow(clippy::type_complexity)]
+    pub(in crate::scene) fn upgrade(
+        &self,
+    ) -> Option<(
+        std::sync::Arc<Vec<BlockWireGpu>>,
+        std::sync::Arc<Vec<CircleGpu>>,
+        std::sync::Arc<Vec<EllipseGpu>>,
+        wire_arena::ContributorSet,
+        u64,
+    )> {
+        Some((
+            self.blocks.upgrade()?,
+            self.circles.upgrade()?,
+            self.ellipses.upgrade()?,
+            self.contributors.clone(),
+            self.partition_depth_generation,
+        ))
+    }
 }
 
 /// GPU copies of `source`'s instance buffers, with its recorded slots pointed
@@ -7106,6 +7193,7 @@ impl MultiPipeline {
             mesh_batch_cache: Default::default(),
             wire_buffer_cache: rustc_hash::FxHashMap::default(),
             shared_overlays: rustc_hash::FxHashMap::default(),
+            hidden_placements: rustc_hash::FxHashMap::default(),
             text_atlas: None,
             analytic_base: None,
             arena_pool: ArenaPool::default(),
@@ -7136,6 +7224,7 @@ impl iced::widget::shader::Pipeline for MultiPipeline {
             mesh_batch_cache: Default::default(),
             wire_buffer_cache: rustc_hash::FxHashMap::default(),
             shared_overlays: rustc_hash::FxHashMap::default(),
+            hidden_placements: rustc_hash::FxHashMap::default(),
             text_atlas: None,
             analytic_base: None,
             arena_pool: ArenaPool::default(),

@@ -2570,7 +2570,12 @@ impl Scene {
                 }
 
                 if context.is_instanced() {
-                    return true;
+                    return crate::scene::render_graph::member_leads_to_kind(
+                        document,
+                        entity,
+                        &mut hatch_block_memo,
+                        &|entity| matches!(entity, EntityType::Hatch(_)),
+                    );
                 }
                 if (self.session.visibility.object_isolation.hides(common.handle)
                     && (plot_only || !self.session.is_revealed(common.handle)))
@@ -2808,7 +2813,12 @@ impl Scene {
                     return false;
                 }
                 if context.is_instanced() {
-                    return true;
+                    return crate::scene::render_graph::member_leads_to_kind(
+                        &self.session.document,
+                        entity,
+                        &mut wipeout_block_memo,
+                        &|entity| matches!(entity, EntityType::Wipeout(_)),
+                    );
                 }
                 if self.entity_temporarily_hidden(common.handle)
                     || (plot_only
@@ -4200,6 +4210,10 @@ impl Scene {
         // and named parameters into the fresh one.
         self.session.parametric_constraints.clear();
         self.session.named_parameters = crate::scene::named_parameters::ParameterTable::new();
+        // Nor its never-opened layouts: a layout of the next drawing with the
+        // same name would be fitted to its page on its first showing, losing
+        // the view it was saved with.
+        self.layout_setup.unopened_layouts.clear();
         self.bump_constraints_epoch();
         self.bump_geometry();
         self.bump_layout_epoch();

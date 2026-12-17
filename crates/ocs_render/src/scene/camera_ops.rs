@@ -1102,6 +1102,7 @@ impl Scene {
     fn apply_active_vport_camera(&mut self) -> bool {
         // Restore the single tile's visual style + grid/snap from the *Active
         // entry, independent of where the camera itself comes from below.
+        let metric = self.drawing_is_metric();
         if let Some(vp) = self
             .session.document
             .vports
@@ -1110,6 +1111,7 @@ impl Scene {
         {
             let mode = vp.render_mode;
             let (grid_on, snap_on) = (vp.grid_on, vp.snap_on);
+            let spacing = ViewSpacing::of_vport(vp, metric);
             let mut tiles = self.view_state.model_tiles.borrow_mut();
             let active = self
                 .view_state.active_model_tile
@@ -1119,6 +1121,7 @@ impl Scene {
                 t.render_mode = mode;
                 t.grid_on = grid_on;
                 t.snap_on = snap_on;
+                t.spacing = spacing;
             }
         }
         // Restore from the standard *Active VPORT entry. (Earlier builds also
@@ -1140,6 +1143,22 @@ impl Scene {
         *self.view_state.camera.borrow_mut() = new_cam;
         self.epochs.camera_generation += 1;
         true
+    }
+
+    /// The rotation of a camera looking along `view_direction`, turned by
+    /// `twist`, in f64: the camera's own (`camera_from_view_mode`) is f32.
+    pub(super) fn view_rotation64(
+        view_direction: document::types::Vector3,
+        twist: f64,
+    ) -> glam::DQuat {
+        let vd64 = glam::DVec3::new(view_direction.x, view_direction.y, view_direction.z)
+            .normalize_or(glam::DVec3::Z);
+        let yaw64 = if vd64.x.abs() < 1e-6 && vd64.y.abs() < 1e-6 {
+            0.0
+        } else {
+            vd64.x.atan2(-vd64.y)
+        };
+        view::camera::yaw_pitch_to_dquat(yaw64, vd64.z.clamp(-1.0, 1.0).asin(), -twist)
     }
 
     /// Decode a saved view into a `Camera`. This is the single shared decoder
@@ -1197,15 +1216,7 @@ impl Scene {
         // target far from the drawing stores a view_center hundreds of
         // millions of units long, and f32 axes, true to ~1e-7, then misplace
         // the content by tens of units.
-        let vd64 = glam::DVec3::new(view_direction.x, view_direction.y, view_direction.z)
-            .normalize_or(glam::DVec3::Z);
-        let yaw64 = if vd64.x.abs() < 1e-6 && vd64.y.abs() < 1e-6 {
-            0.0
-        } else {
-            vd64.x.atan2(-vd64.y)
-        };
-        let rotation64 =
-            view::camera::yaw_pitch_to_dquat(yaw64, vd64.z.clamp(-1.0, 1.0).asin(), -twist);
+        let rotation64 = Self::view_rotation64(view_direction, twist);
         let target = base
             + rotation64 * glam::DVec3::X * view_center.x
             + rotation64 * glam::DVec3::Y * view_center.y;
@@ -1364,6 +1375,20 @@ impl Scene {
             return false;
         }
 
+        let metric = self.drawing_is_metric();
+        // The entries are in another order than the panes were (the active one
+        // is first), and they do not hold the 2D lock: find it by the rectangle.
+        let old_tiles = self.view_state.model_tiles.borrow().clone();
+        let plan_lock = |vp: &document::tables::VPort| {
+            old_tiles
+                .iter()
+                .find(|tile| {
+                    let (ll, ur) = Self::tile_rect_to_vport(tile.rect);
+                    Self::vport_rect_matches(vp, ll, ur)
+                })
+                .map(|tile| tile.plan_lock.clone())
+                .unwrap_or_default()
+        };
         let tiles: Vec<ModelTile> = active_vports
             .iter()
             .filter_map(|vp| {
@@ -1373,6 +1398,8 @@ impl Scene {
                     render_mode: vp.render_mode,
                     grid_on: vp.grid_on,
                     snap_on: vp.snap_on,
+                    spacing: ViewSpacing::of_vport(vp, metric),
+                    plan_lock: plan_lock(vp),
                 })
             })
             .collect();
@@ -1504,6 +1531,7 @@ impl Scene {
             }
         }
 
+        let metric = self.drawing_is_metric();
         let mut scene_objects_changed = false;
         for tile in ordered_tiles {
             let (ll, ur) = Self::tile_rect_to_vport(tile.rect);
@@ -1551,6 +1579,7 @@ impl Scene {
             // Each viewport persists its own grid display + grid-snap (#121).
             entry.grid_on = tile.grid_on;
             entry.snap_on = tile.snap_on;
+            tile.spacing.store_in_vport(&mut entry, metric);
             if !entry.handle.is_valid() {
                 entry.handle = self.session.document.allocate_handle();
             }
@@ -1644,6 +1673,63 @@ impl Scene {
             .get()
             .min(tiles.len().saturating_sub(1));
         tiles.get(active).map(|t| (t.grid_on, t.snap_on))
+    }
+
+    /// MEASUREMENT, which picks the default snap and grid spacing.
+    pub(super) fn drawing_is_metric(&self) -> bool {
+        self.session.document.header.measurement != 0
+    }
+
+    /// The layout viewport that keeps the live display settings in paper
+    /// space: the one the user works in, else the layout's sheet viewport.
+    fn paper_display_viewport_handle(&self) -> Handle {
+        self.session
+            .active_viewport
+            .filter(|h| h.is_valid())
+            .unwrap_or_else(|| self.current_layout_sheet_viewport_handle())
+    }
+
+    /// The active view's snap and grid spacing, from the same place as
+    /// [`Self::active_tile_grid_snap`].
+    pub fn active_view_spacing(&self) -> ViewSpacing {
+        let metric = self.drawing_is_metric();
+        if self.session.current_layout != "Model" {
+            let handle = self.paper_display_viewport_handle();
+            return match self.session.document.get_entity(handle) {
+                Some(EntityType::Viewport(vp)) => ViewSpacing::of_viewport(vp, metric),
+                _ => ViewSpacing::of_units(metric),
+            };
+        }
+        let tiles = self.view_state.model_tiles.borrow();
+        let active = self
+            .view_state
+            .active_model_tile
+            .get()
+            .min(tiles.len().saturating_sub(1));
+        tiles
+            .get(active)
+            .map_or_else(|| ViewSpacing::of_units(metric), |tile| tile.spacing)
+    }
+
+    /// Keeps `spacing` in the active view. A save writes it to the file.
+    pub fn set_active_view_spacing(&mut self, spacing: ViewSpacing) {
+        let metric = self.drawing_is_metric();
+        if self.session.current_layout != "Model" {
+            let handle = self.paper_display_viewport_handle();
+            if let Some(EntityType::Viewport(vp)) = self.session.document.get_entity_mut(handle) {
+                spacing.store_in_viewport(vp, metric);
+            }
+            return;
+        }
+        let mut tiles = self.view_state.model_tiles.borrow_mut();
+        let active = self
+            .view_state
+            .active_model_tile
+            .get()
+            .min(tiles.len().saturating_sub(1));
+        if let Some(tile) = tiles.get_mut(active) {
+            tile.spacing = spacing;
+        }
     }
 
     /// Set the paper-space camera from the sheet viewport's stored view.
@@ -1913,13 +1999,10 @@ impl Scene {
             // Hatches, wipeouts and raster images are GPU-only and may carry
             // no normal wire outline, so include their visible paper bounds.
             let (hatches, wipeouts, images) = self.paper_sheet_render_models();
+            // At the height each one is drawn at, as the model's extents.
             for hatch in hatches.iter().chain(wipeouts.iter()) {
-                for &[x, y] in hatch.boundary.iter() {
-                    include(
-                        hatch.world_origin[0] + x as f64,
-                        hatch.world_origin[1] + y as f64,
-                        0.0,
-                    );
+                for [x, y, z] in hatch.world_outline() {
+                    include(hatch.world_origin[0] + x, hatch.world_origin[1] + y, z);
                 }
             }
             for image in images.iter() {
@@ -2211,15 +2294,15 @@ impl Scene {
             } else {
                 std::sync::Arc::new(self.synced_hatch_models(&self.view_spec(block, None, scale, None, None), false))
             };
+            // Each fill is measured where it is drawn: at its elevation, or
+            // in its own plane, not on Z = 0. The depth a viewport and ZOOM
+            // EXTENTS size from these extents left out a fill far below the
+            // rest of the model, and it was not drawn.
             for hatch in hatches.iter() {
-                for &[x, y] in hatch.boundary.iter() {
-                    // NaN-NaN separators between disconnected paths fall out on
+                for [x, y, z] in hatch.world_outline() {
+                    // NaN separators between disconnected paths fall out on
                     // the finite test — they must not be treated as vertices.
-                    let point = glam::DVec3::new(
-                        hatch.world_origin[0] + x as f64,
-                        hatch.world_origin[1] + y as f64,
-                        0.0,
-                    );
+                    let point = glam::DVec3::new(hatch.world_origin[0] + x, hatch.world_origin[1] + y, z);
                     if point.is_finite() {
                         fold!(Some((point, point)));
                     }

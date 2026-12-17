@@ -69,6 +69,8 @@ mod hatch_imperial_tests;
 mod hatch_tab_tests;
 #[cfg(test)]
 mod measurement_setvar_tests;
+#[cfg(test)]
+mod base_point_tests;
 pub(crate) use crate::modules::annotate::extraction_catalog;
 mod attr_editor;
 mod insert_attributes;
@@ -172,6 +174,8 @@ pub use crate::ui::panel_events;
 mod paste_special_tests;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod plugin_host;
+#[cfg(test)]
+mod named_parameters_dialog_tests;
 /// Pure panel surface store (api v29): publish/ownership/revision
 /// semantics for plugin-declared scene surfaces. Compiles for wasm too —
 /// the web runtime has no plugin host, so the store stays empty there and
@@ -246,6 +250,8 @@ mod update;
 #[cfg(test)]
 mod table_content_tests;
 mod view;
+#[cfg(test)]
+mod view_spacing_tests;
 #[cfg(test)]
 mod viewport_dimension_tests;
 mod visibility;
@@ -680,6 +686,8 @@ pub(super) struct OpenCADStudio {
     pub(crate) hatch_ui: HatchUi,
     /// The External References palette and attach (`XrefUi`).
     pub(crate) xref_ui: Box<XrefUi>,
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) ifc_work: Option<commands::ifc_work::Work>,
     pub(crate) ifc_review_scope: Option<(u64,u64,u64)>,
     ifc_inspections:ifc_inspection::InspectionQueue<(u64,u64,u64,crate::ui::window::xref_manager::XrefRowId)>,
     /// What Clean Screen hid, to show it again (`CleanScreenSaved`).
@@ -1613,6 +1621,9 @@ pub(crate) struct DraftingSettingsUi {
     rect_suppressed_ortho: bool,
     /// Orthogonal drawing constraint (F8): constrains picks to 0°/90°/180°/270°.
     ortho_mode: bool,
+    /// The active view's snap and grid spacing. The drawing keeps it, for each
+    /// viewport: change it with `set_view_spacing`.
+    spacing: crate::scene::ViewSpacing,
     /// The UCS a dynamic UCS replaced, by tab id, restored when that tab's
     /// command ends.
     dynamic_ucs_restore: Option<(u64, Option<document::tables::Ucs>)>,
@@ -1635,6 +1646,9 @@ pub(crate) struct StatusUi {
     /// pointer leaves the root for the opened menu.
     status_menu_tooltip_hidden: bool,
     cycle_badge: Option<(u64, Point)>,
+    /// The overlapping objects under the badge, top first: what Shift+Space
+    /// cycles through.
+    cycle_hits: Vec<document::Handle>,
     /// Which status-bar pills the user has chosen to show (persisted).
     statusbar_config: crate::ui::statusbar::statusbar_config::StatusBarConfig,
     /// Frame-budget HUD (Phase 5.3): overlays the last wire re-tessellation
@@ -2149,6 +2163,9 @@ pub(crate) struct SelectionUi {
     /// gathered so far rather than subtract one thing. (#596)
     select_remove_mode: bool,
     cycle_candidates: Option<SelectionCycle>,
+    /// The object Shift+Space lit among those under the cursor (tab, cursor
+    /// point, object): a click there picks it.
+    space_cycle: Option<(u64, Point, document::Handle)>,
     /// Drawing defaults captured by ADDSELECTED before it adopts the template
     /// object's properties, restored when the launched draw command ends so
     /// ADDSELECTED doesn't permanently change CLAYER / CECOLOR / … (issue #239).
@@ -2647,6 +2664,9 @@ pub(crate) struct PluginHost {
     /// at pump ticks — the UI loop never blocks on plugin answers.
     #[cfg(not(target_arch = "wasm32"))]
     plugin_grip_deliveries: crate::plugin::grip_points::PluginGripDeliveries,
+    /// A timed grip pump pass is already on its way.
+    #[cfg(not(target_arch = "wasm32"))]
+    plugin_grip_pump_armed: bool,
     /// The visual-only live-geometry phase of the active custom-grip drag
     /// (API v12): stashed originals of the entities the plugin's move
     /// answers are swapping in; restored byte-identically before the settle
@@ -3239,6 +3259,7 @@ impl OpenCADStudio {
                 drafting_settings_close_confirm: false,
                 rect_suppressed_ortho: false,
                 ortho_mode: false,
+                spacing: crate::scene::ViewSpacing::default(),
                 dynamic_ucs_restore: None,
             },
             status_ui: StatusUi {
@@ -3250,6 +3271,7 @@ impl OpenCADStudio {
                 status_menu_tooltip_hidden: false,
                 statusbar_config: crate::ui::statusbar::statusbar_config::StatusBarConfig::default(),
                 cycle_badge: None,
+                cycle_hits: Vec::new(),
                 perf_hud: false,
                 modemacro: String::new(),
             },
@@ -3425,6 +3447,8 @@ impl OpenCADStudio {
                 hatch_panel_shown: false,
                 hatch_boundary_warning: None,
             },
+            #[cfg(not(target_arch = "wasm32"))]
+            ifc_work: None,
             ifc_review_scope: None,
             ifc_inspections:Default::default(),
             xref_ui: Box::new(XrefUi {
@@ -3495,6 +3519,7 @@ impl OpenCADStudio {
                 selection_revision_by_tab: rustc_hash::FxHashMap::default(),
                 select_remove_mode: false,
                 cycle_candidates: None,
+                space_cycle: None,
                 add_selected_restore: None,
                 transparent_select: None,
             },
@@ -3724,6 +3749,8 @@ impl OpenCADStudio {
                 plugin_grip_hover: None,
                 #[cfg(not(target_arch = "wasm32"))]
                 plugin_grip_deliveries: Default::default(),
+                #[cfg(not(target_arch = "wasm32"))]
+                plugin_grip_pump_armed: false,
                 #[cfg(not(target_arch = "wasm32"))]
                 plugin_grip_live_originals: Vec::new(),
                 #[cfg(not(target_arch = "wasm32"))]

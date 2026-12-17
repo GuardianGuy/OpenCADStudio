@@ -957,6 +957,33 @@ impl Primitive {
                     owner.is_some_and(|owner| target.share_hatches_from(device, queue, owner))
                 })
             };
+            // Another viewport of this frame uploaded this very text over this
+            // arena, though not the one whose arena this view draws: viewports
+            // freezing the same layers show the same text, whichever layers
+            // the first viewport freezes.
+            let text_donor = {
+                let target = &pipeline.inners[slots[i]];
+                let stale = target.cached_arena_id != arena_content
+                    || target
+                        .cached_text_source
+                        .as_ref()
+                        .is_none_or(|source| !Arc::ptr_eq(source, &vp.text_verts));
+                stale
+                    .then(|| {
+                        slots[..i].iter().copied().find(|&other| {
+                            let donor = &pipeline.inners[other];
+                            other != slots[i]
+                                && Some(other) != owner_slot
+                                && donor.cached_arena_id == arena_content
+                                && donor
+                                    .cached_text_source
+                                    .as_ref()
+                                    .is_some_and(|source| Arc::ptr_eq(source, &vp.text_verts))
+                        })
+                    })
+                    .flatten()
+                    .map(|donor| pipeline.inners[donor].text_buffers())
+            };
             let (inner, arena_owner) = slot_and_owner(&mut pipeline.inners, slots[i], owner_slot);
             // A slot that drew a borrowed arena last frame and owns its content
             // now holds no arena of its own: build one.
@@ -1329,24 +1356,26 @@ impl Primitive {
             if text_source_changed || text_wire_changed {
                 // The viewport whose arena this one draws uploaded the same
                 // text this frame (same document text, same wire set).
-                let shared = arena_owner.filter(|owner| {
-                    owner.cached_arena_id == arena_content
-                        && owner
-                            .cached_text_source
-                            .as_ref()
-                            .is_some_and(|source| Arc::ptr_eq(source, &vp.text_verts))
-                });
+                let shared = arena_owner
+                    .filter(|owner| {
+                        owner.cached_arena_id == arena_content
+                            && owner
+                                .cached_text_source
+                                .as_ref()
+                                .is_some_and(|source| Arc::ptr_eq(source, &vp.text_verts))
+                    })
+                    .map(crate::scene::pipeline::Pipeline::text_buffers)
+                    .or(text_donor);
                 match shared {
-                    Some(owner) => inner.share_text_from(owner),
+                    Some(text) => inner.share_text(text),
+                    // A view freezing layers draws the base's block text
+                    // without the objects it hides, as its plain text.
                     None => inner.upload_text(
                         device,
                         queue,
                         &vp.text_verts[..],
-                        if base_wires.as_ref().is_some_and(|(base, _)| base.hidden.is_some()) {
-                            &vp_wires[..]
-                        } else {
-                            &arena_wires[..]
-                        },
+                        &arena_wires[..],
+                        base_wires.as_ref().and_then(|(base, _)| base.hidden.as_deref()),
                         &draw_depths,
                     ),
                 }
@@ -2167,8 +2196,29 @@ retained_contributors={}",
                 };
                 // A view freezing layers draws a copy of the base's
                 // placements with its frozen objects hidden: the block
-                // geometry stays the base's, one copy for every such view.
-                let from_base = want ^ 0xF00D_0000_0000;
+                // geometry stays the base's. The copy depends on the base and
+                // the objects hidden alone, not on the view's scale: views
+                // hiding the same objects draw the one the first of them made.
+                let from_base = hidden_placements_key(arena_content, vp.draw_depth_generation, base.hidden_sig);
+                let made = base
+                    .hidden
+                    .as_ref()
+                    .filter(|_| inner.analytic_key != from_base && crate::scene::pipeline::analytic_patch_enabled())
+                    .and_then(|_| pipeline.hidden_placements.get(&from_base))
+                    .and_then(crate::scene::pipeline::HiddenPlacements::upgrade);
+                if let Some(lists) = made {
+                    (
+                        inner.gpu_block_wires,
+                        inner.gpu_circles,
+                        inner.gpu_ellipses,
+                        inner.partition_contributors,
+                        inner.partition_depth_generation,
+                    ) = lists;
+                    // Only the slot that made the copy writes into it.
+                    inner.analytic_slots = None;
+                    inner.analytic_key = from_base;
+                    inner.analytic_own = true;
+                }
                 if let Some(hidden) = base.hidden.as_ref().filter(|_| {
                     inner.analytic_key != from_base && crate::scene::pipeline::analytic_patch_enabled()
                 }) {
@@ -2215,6 +2265,10 @@ retained_contributors={}",
                             Ok(_) => {
                                 inner.analytic_key = from_base;
                                 inner.analytic_own = true;
+                                pipeline.hidden_placements.retain(|_, copy| copy.upgrade().is_some());
+                                pipeline
+                                    .hidden_placements
+                                    .insert(from_base, crate::scene::pipeline::HiddenPlacements::of(inner));
                             }
                             Err(reason) => {
                                 inner.analytic_key = u64::MAX;
@@ -5618,11 +5672,33 @@ impl Scene {
         source_key: u64,
         depth_map: &rustc_hash::FxHashMap<u64, [f32; 2]>,
     ) -> std::sync::Arc<Vec<crate::scene::pipeline::text_gpu::TextVertex>> {
+        self.gather_shown_text_verts(wires, wire_content_id, source_key, None, depth_map)
+    }
+
+    /// The text sets a frame gathers: the shared base's, those of the views
+    /// freezing layers and each view's overlay, kept for every viewport of the
+    /// frame. Emptied midway, a view gathered its set again, and the copy was
+    /// uploaded apart from the one the views before it share.
+    fn text_cache_limit(&self) -> usize {
+        (2 * self.frame_wire_set_count() + 2).max(8)
+    }
+
+    /// [`Self::gather_text_verts`] without the glyphs of the `hidden`
+    /// objects (keyed apart by the caller).
+    pub(in crate::scene) fn gather_shown_text_verts(
+        &self,
+        wires: &[WireModel],
+        wire_content_id: u64,
+        source_key: u64,
+        hidden: Option<&rustc_hash::FxHashSet<Handle>>,
+        depth_map: &rustc_hash::FxHashMap<u64, [f32; 2]>,
+    ) -> std::sync::Arc<Vec<crate::scene::pipeline::text_gpu::TextVertex>> {
         use std::sync::Arc;
+        let limit = self.text_cache_limit();
         let remember_content = |vertices: &Arc<Vec<crate::scene::pipeline::text_gpu::TextVertex>>| {
             let mut cache = self.memos.sdf_text_cache.borrow_mut();
             // Both newly gathered and reused vertices create a content key.
-            if cache.len() >= 8 {
+            if cache.len() >= limit {
                 cache.clear();
             }
             cache.insert(wire_content_id, Arc::clone(vertices));
@@ -5669,7 +5745,12 @@ impl Scene {
             wires
                 .par_iter()
                 .filter(|w| {
-                    w.display_visible && w.render_instance.is_none() && !w.text_verts.is_empty()
+                    w.display_visible
+                        && w.render_instance.is_none()
+                        && !w.text_verts.is_empty()
+                        && hidden.is_none_or(|hidden| {
+                            Scene::handle_from_wire_name(&w.name).is_none_or(|handle| !hidden.contains(&handle))
+                        })
                 })
                 .flat_map_iter(|w| {
                     // Bake the host wire's draw-order depth into its glyphs so
@@ -5699,7 +5780,7 @@ impl Scene {
         remember_content(&verts);
         {
             let mut last = self.tessellation.last_sdf_text.borrow_mut();
-            if last.len() > 8 {
+            if last.len() > limit {
                 last.clear();
             }
             last.insert(source_key, (self.epochs.geometry_epoch, verts.clone()));
@@ -6194,6 +6275,7 @@ impl Scene {
                 render_mode: model_render_mode,
                 active: true,
                 grid_on: false,
+                spacing: crate::scene::ViewSpacing::default(),
                 paper_sheet: false,
                 sheet_over: false,
             }]
@@ -6459,6 +6541,7 @@ impl Scene {
             },
             active: is_active,
             grid_on: tile.grid_on,
+            spacing: tile.spacing,
             paper_sheet: false,
             sheet_over: false,
         };
@@ -7135,13 +7218,11 @@ impl Scene {
         let draw_depths = self.draw_depth_map();
         vp_mark("meshes-depths");
         // Over a shared base, the base's glyphs (shared by every view of it)
-        // and the overlay's apart.
+        // and the overlay's apart. A view freezing layers draws the base's
+        // without those of the objects it hides, as its arena does: one set
+        // for every view hiding the same objects.
         let mut arena_base = arena_base;
-        let text_verts = match arena_base
-            .as_mut()
-            .filter(|base| base.hidden.is_none())
-            .and_then(|base| Some((base.wires.upgrade()?, base)))
-        {
+        let text_verts = match arena_base.as_mut().and_then(|base| Some((base.wires.upgrade()?, base))) {
             Some((base_wires, base)) => {
                 base.overlay_text = self.gather_text_verts(
                     &base.overlay,
@@ -7149,7 +7230,24 @@ impl Scene {
                     0x6000_0000_0000_0000 | (base.overlay_id >> 4),
                     &draw_depths,
                 );
-                self.gather_text_verts(&base_wires, base.content_id, 0x5000_0000_0000_0000, &draw_depths)
+                match base.hidden.as_deref() {
+                    Some(hidden) => {
+                        let content = {
+                            use std::hash::{Hash, Hasher};
+                            let mut hasher = rustc_hash::FxHasher::default();
+                            (base.content_id, base.hidden_sig).hash(&mut hasher);
+                            hasher.finish()
+                        };
+                        self.gather_shown_text_verts(
+                            &base_wires,
+                            content,
+                            0x7000_0000_0000_0000 | (base.hidden_sig >> 4),
+                            Some(hidden),
+                            &draw_depths,
+                        )
+                    }
+                    None => self.gather_text_verts(&base_wires, base.content_id, 0x5000_0000_0000_0000, &draw_depths),
+                }
             }
             None => self.gather_text_verts(&all_wires, wire_content_id, text_source_key, &draw_depths),
         };
@@ -8128,6 +8226,13 @@ fn slot_and_owner(
     }
 }
 
+/// The key of a copy of the shared base's block, circle and ellipse
+/// placements with the objects of `hidden_sig` left out: the base and those
+/// objects alone set it, not the scale of the view drawing it.
+fn hidden_placements_key(arena_content: u64, depth_generation: u64, hidden_sig: u64) -> u64 {
+    arena_content ^ depth_generation.rotate_left(7) ^ 0xBA5E_0000 ^ hidden_sig.rotate_left(29) ^ 0xF00D_0000_0000
+}
+
 /// What a viewport's culls and level-of-detail passes depend on of its
 /// camera: the projection it draws with. Panning a sheet moves the sheet's
 /// camera (and the camera generation) but not the view of a viewport on it,
@@ -8232,8 +8337,16 @@ impl Scene {
             });
         let depth = self.draw_depth_side_generation(false);
         let hidden_sig = frozen_view.as_ref().map_or(0, |(_, _, sig)| *sig);
-        let overlay_id =
-            (view_content ^ content_id.rotate_left(23) ^ depth.rotate_left(47) ^ hidden_sig.rotate_left(11)) | 1;
+        // Hashed, not mixed by hand: content ids are small counters, and the
+        // low bit that keeps the id from 0 (no overlay) made two of them, one
+        // odd and the even one below, the same id. The viewports of those
+        // two sets then drew each other's walked linetypes from the cache.
+        let overlay_id = {
+            use std::hash::{Hash, Hasher};
+            let mut hasher = rustc_hash::FxHasher::default();
+            (view_content, content_id, depth, hidden_sig).hash(&mut hasher);
+            hasher.finish() | 1
+        };
         let changed = frozen_view.as_ref().map(|(_, changed, _)| Arc::clone(changed));
         let (overlay, overlay_parts) = {
             let mut cache = self.caches.overlay_cache.borrow_mut();

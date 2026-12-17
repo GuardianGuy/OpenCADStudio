@@ -48,8 +48,13 @@ impl OpenCADStudio {
         // capture only button presses, never CursorMoved — so the move
         // leaks through the stack to the pane mouse_area beneath and
         // would track the crosshair over the dropdown's empty areas.
-        // Drop the move here instead. (#227)
+        // Drop the move here instead. (#227) Its position is still kept: a
+        // middle press over the dropdown closes it and starts a pan from
+        // there, and a stale position made the view jump by the distance
+        // the cursor had travelled meanwhile (#5098).
         if self.ribbon.open_dropdown.is_some() || self.colors.color_picker.is_some() {
+            let i = self.active_tab;
+            self.tabs[i].scene.selection.borrow_mut().input.last_move_pos = Some(p);
             return Task::none();
         }
         let i = self.active_tab;
@@ -1573,7 +1578,8 @@ impl OpenCADStudio {
                 height: vp_size.1,
             };
             let cursor_world = self.cursor_model_point(i, &edit_cam, p, bounds);
-            let (gx, gy, adaptive) = (self.prefs.grid_spacing_x, self.prefs.grid_spacing_y, self.prefs.grid_adaptive);
+            let [gx, gy] = self.drafting_settings.spacing.grid.map(|step| step as f32);
+            let adaptive = self.prefs.grid_adaptive;
             let visible_step = |distance: f32, fov_y: f32| {
                 let (sx, sy) = crate::ui::overlay::compute_grid_steps(
                     gx, gy, distance, fov_y, bounds, adaptive,
@@ -1869,7 +1875,29 @@ impl OpenCADStudio {
                         );
                     }
                 }
-                snap
+                // An Apparent Intersection, PER or TAN marker, and the hovered
+                // object's offer (#1914), come only from the settled pass: keep
+                // them while they still hold instead of blinking off on every
+                // moved pixel. The cached hit is in canvas pixels; this pass
+                // works in pane pixels.
+                let previous = self.tabs[i].snap_result.map(|mut hit| {
+                    hit.screen.x -= tile_b.x;
+                    hit.screen.y -= tile_b.y;
+                    hit
+                });
+                let radius = self.snapper.osnap_radius_px;
+                crate::snap::keep_settled_only(snap, previous, p, radius, |hit| {
+                    crate::snap::hovers_source(
+                        hit,
+                        &snap_candidates,
+                        cursor_world,
+                        p,
+                        view_rot,
+                        eye,
+                        bounds,
+                        radius,
+                    )
+                })
             } else if live_preview_enabled {
                 // Keep the last sample's marker until the next sample decides.
                 // The object under the cursor offers its nearest point from
@@ -2020,7 +2048,8 @@ impl OpenCADStudio {
             // content), so snap / hit-test / preview run exactly like the
             // main model view — no paper projection, tracks pan/zoom/twist.
             let cursor_world = self.cursor_model_point(i, &edit_cam, p, bounds);
-            let (gx, gy, adaptive) = (self.prefs.grid_spacing_x, self.prefs.grid_spacing_y, self.prefs.grid_adaptive);
+            let [gx, gy] = self.drafting_settings.spacing.grid.map(|step| step as f32);
+            let adaptive = self.prefs.grid_adaptive;
             let visible_step = |distance: f32, fov_y: f32| {
                 let (sx, sy) = crate::ui::overlay::compute_grid_steps(
                     gx, gy, distance, fov_y, bounds, adaptive,

@@ -603,6 +603,12 @@ impl OpenCADStudio {
         i: usize,
         mut caches: crate::scene::DerivedCaches,
     ) {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let tab = &mut self.tabs[i];
+            tab.ifc_reload_cache = Default::default();
+            tab.ifc_reload_cache.remember(&tab.scene.session.document, &caches.xrefs);
+        }
         self.tabs[i].scene.display_settings.local_extent_max = caches.local_extent_max;
         self.tabs[i].scene.display_settings.local_center = caches.local_center;
         self.tabs[i].scene.models.hatches = caches.hatches;
@@ -842,6 +848,10 @@ impl OpenCADStudio {
         self.install_native_edit_guard(i, &path, opened_fingerprint);
         self.tabs[i].scene.models.material_base_dir = path.parent().map(std::path::Path::to_path_buf);
         self.tabs[i].scene.session.document = doc;
+        // The tab may be the starting drawing's, whose layouts were never
+        // opened. The opened file's layouts show as it saved them: one with
+        // the same name is not fitted to its page on its first showing.
+        self.tabs[i].scene.layout_setup.unopened_layouts.clear();
         self.tabs[i].xref_unloaded =
             crate::io::xref_model::UnloadSet::from_document(&self.tabs[i].scene.session.document);
         self.tabs[i].ifccad_alpha_acknowledged = false;

@@ -461,6 +461,7 @@ impl OpenCADStudio {
                             self.space_mouse.spacemouse.status(),
                             self.space_mouse.spacemouse_paused,
                             self.space_mouse.spacemouse_details,
+                            self.plan_locked(self.active_tab),
                         ),
                         {
                             #[cfg(not(target_arch = "wasm32"))]
@@ -715,9 +716,18 @@ impl OpenCADStudio {
             }
             super::super::ModalKind::DrawingUnits => {
                 let state = self.dialogs.drawing_units.as_ref()?;
-                sized_flow(ex, 640, 540, |flow| {
-                    crate::ui::window::drawing_units::view_window(state, flow)
-                })
+                // The two format groups sit side by side: narrower than that
+                // they squeeze their lists, so the width does not go below
+                // it; lower than the header, a few rows and the buttons, the
+                // settings would have no room to scroll in. (#5083)
+                let build = |flow| crate::ui::window::drawing_units::view_window(state, flow);
+                crate::ui::modal::intrinsic_with_min(
+                    build(crate::ui::modal::ModalSizing::INTRINSIC),
+                    build(crate::ui::modal::ModalSizing::FILL),
+                    iced::Size::new(640.0, 540.0),
+                    ex,
+                    iced::Size::new(640.0, 280.0),
+                )
             }
             super::super::ModalKind::BlockDefinition => {
                 let state = self.block_dialogs.block_definition.as_ref()?;

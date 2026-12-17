@@ -67,6 +67,8 @@ mod quick_profile_tests;
 mod geometry_cleanup_tests;
 mod ifc_plan;
 mod ifc_xref_actions;
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) mod ifc_work;
 #[cfg(test)]
 mod layer_variable_tests;
 #[cfg(test)]
@@ -113,21 +115,17 @@ pub(crate) use log_file::{
 };
 mod anno_scale_prompt;
 mod surface_list;
-mod adjust_network;
-mod point_status;
-mod import_fxl;
 mod conform_surface;
 mod conform_drainage;
 mod conform_string;
 mod mc_export;
 mod conform_point;
-mod import_jobxml;
 /// Millimetres in a drawing unit; a unitless drawing is taken as metres.
 pub(in crate::app) fn units_mm(insertion_units: i16) -> f64 {
     conform_surface::units(insertion_units).0
 }
 
-mod import_12da;
+mod alignment_import;
 mod import_points;
 pub(in crate::app) mod string_name;
 mod process_linework;
