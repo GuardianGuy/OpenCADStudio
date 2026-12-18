@@ -52,6 +52,29 @@ fn arch(document: &document::Document, handle: Handle) -> Option<&document::clas
     }
 }
 
+/// The drawing's own network label of class `dxf`: its typed form and its
+/// label style (the record's fourth reference). A new label is written in
+/// that form: the record's class run and settings come from a label the
+/// application saved, not from values made up here.
+fn network_label_form(document: &document::Document, dxf: &str) -> Option<(c3d::NetworkPartLabel, Handle)> {
+    document.entities().find_map(|e| match e {
+        EntityType::Extended(x) => match &x.data {
+            document::entities::ExtendedEntityData::Arch(a) if a.dxf_name == dxf => {
+                let label = a.network_part_label()?;
+                let style = a.typed_handles().get(3).map(|r| r.0).filter(|h| *h != 0)?;
+                Some((label, Handle::new(style)))
+            }
+            _ => None,
+        },
+        _ => None,
+    })
+}
+
+/// The refusal for a network label of class `dxf` the drawing has no form of.
+fn no_label_form(dxf: &str) -> String {
+    crate::tf!("The drawing has no {} to carry the new label's form and style.", dxf).into_owned()
+}
+
 /// The newest profile of `alignment`.
 fn newest_profile(document: &document::Document, alignment: Handle) -> Option<Handle> {
     arch(document, alignment)?
@@ -801,25 +824,32 @@ impl OpenCADStudio {
             "-CREATESURFACE" => {
                 let doc = &self.tabs[i].scene.session.document;
                 let cogo = c3d::cogo_points(doc);
+                // The first COGO point of each number, as a search from the start finds it.
+                let mut by_number = std::collections::HashMap::new();
+                for c in &cogo {
+                    by_number.entry(c.number).or_insert(c.position);
+                }
                 let mut points: Vec<Vector3> = Vec::new();
+                let mut taken = std::collections::HashSet::new();
                 for h in &req.objects[0] {
                     let p = match doc.get_entity(*h) {
                         Some(EntityType::Point(p)) => Some(p.location),
                         Some(EntityType::Extended(x)) => match &x.data {
                             document::entities::ExtendedEntityData::Arch(a) => a
                                 .cogo_point_number()
-                                .and_then(|n| cogo.iter().find(|c| c.number == n))
-                                .map(|c| c.position),
+                                .and_then(|n| by_number.get(&n).copied()),
                             _ => None,
                         },
                         _ => None,
                     };
                     // A surface takes one point per plan position.
-                    if let Some(p) = p.filter(|p| !points.iter().any(|q| q.x == p.x && q.y == p.y)) {
+                    // As `==` has it: -0.0 is 0.0 (+ 0.0 makes it so), and NaN matches nothing.
+                    if let Some(p) = p.filter(|p| p.x.is_nan() || p.y.is_nan() || taken.insert(((p.x + 0.0).to_bits(), (p.y + 0.0).to_bits()))) {
                         points.push(p);
                     }
                 }
-                if points.len() < 3 {
+                // Standard breaklines add their own vertices, so strings alone make a surface.
+                if points.len() < 3 && req.objects[1].is_empty() {
                     return Err(crate::t!("A surface needs three or more points apart in plan.").into_owned());
                 }
                 let count = points.len();
@@ -841,7 +871,10 @@ impl OpenCADStudio {
                     weeding_distance: 0.0,
                     weeding_angle: 0.0,
                 };
-                let mut definitions = vec![definition(c3d::TinOperation::AddPoints(points), &[], &[])];
+                let mut definitions = Vec::new();
+                if !points.is_empty() {
+                    definitions.push(definition(c3d::TinOperation::AddPoints(points), &[], &[]));
+                }
                 if let breaklines @ [_, ..] = req.objects[1].as_slice() {
                     let operation = c3d::TinOperation::Breaklines(c3d::TinBreaklineType::Standard, lines(breaklines));
                     definitions.push(definition(operation, &["Breaklines"], breaklines));
@@ -854,7 +887,10 @@ impl OpenCADStudio {
                 self.push_undo_snapshot(i, name);
                 let h = c3d::add_tin_surface_with(&mut self.tabs[i].scene.session.document, &surface, &definitions, false, layer).map_err(refused)?;
                 changes.push((h, ChangeKind::Added));
-                crate::tf!("Surface {} created from {} point(s).", surface, count).into_owned()
+                match req.objects[1].len() {
+                    0 => crate::tf!("Surface {} created from {} point(s).", surface, count).into_owned(),
+                    lines => crate::tf!("Surface {} created from {} point(s) and {} breakline(s).", surface, count, lines).into_owned(),
+                }
             }
             "CREATEPROFILE" => {
                 let alignment = *req.objects[0].first().ok_or("no alignment")?;
@@ -1495,6 +1531,104 @@ impl OpenCADStudio {
                 }
                 crate::tf!("Pressure network {} created with {} pipe(s).", network, req.points.len() - 1).into_owned()
             }
+            "ADDPRESSUREPART" => {
+                let part = *req.objects[0].first().ok_or("no pressure part")?;
+                let at = *req.points.first().ok_or("no point")?;
+                let doc = &self.tabs[i].scene.session.document;
+                // A pressure part's first reference is its network.
+                let network = arch(doc, part)
+                    .and_then(|a| a.typed_handles().first().map(|r| r.0))
+                    .filter(|h| *h != 0)
+                    .map(Handle::new)
+                    .ok_or_else(|| crate::t!("The part names no pressure network.").into_owned())?;
+                let description = match req.text("part") {
+                    Some(d) => d.to_owned(),
+                    None => c3d::pressure_part_descriptions()
+                        .into_iter()
+                        .find(|d| !d.starts_with("pipe-"))
+                        .ok_or("no fitting")?
+                        .to_owned(),
+                };
+                let rotation = req.value("rotation", 0.0).to_radians();
+                self.push_undo_snapshot(i, name);
+                let doc = &mut self.tabs[i].scene.session.document;
+                let h = c3d::add_pressure_part(doc, network, &description, Vector3::new(at.x, at.y, at.z), rotation).map_err(refused)?;
+                changes.push((network, ChangeKind::Modified));
+                changes.push((h, ChangeKind::Added));
+                crate::tf!("{} added.", description).into_owned()
+            }
+            "ADDNETWORKPARTPLANLABEL" => {
+                let parts = req.objects[0].clone();
+                if parts.is_empty() {
+                    return Ok(String::new());
+                }
+                let doc = &self.tabs[i].scene.session.document;
+                let mut plan = Vec::new();
+                for part in parts {
+                    let dxf = if civil_class(doc.get_entity(part).ok_or("no part")?) == Some("AECC_PIPE") { "AECC_PIPE_LABEL" } else { "AECC_STRUCTURE_LABEL" };
+                    let (form, style) = network_label_form(doc, dxf).ok_or_else(|| no_label_form(dxf))?;
+                    plan.push((part, dxf, form, style));
+                }
+                self.push_undo_snapshot(i, name);
+                let doc = &mut self.tabs[i].scene.session.document;
+                for (part, dxf, form, style) in &plan {
+                    let h = if *dxf == "AECC_PIPE_LABEL" {
+                        c3d::add_pipe_label(doc, *part, *style, layer, form)
+                    } else {
+                        c3d::add_structure_label(doc, *part, *style, layer, form)
+                    }
+                    .map_err(refused)?;
+                    changes.push((h, ChangeKind::Added));
+                }
+                crate::tf!("{} network label(s) added.", plan.len()).into_owned()
+            }
+            "ADDSPANNINGPIPEPLANLABEL" => {
+                let pipe = *req.objects[0].first().ok_or("no pipe")?;
+                let members: Vec<Handle> = req.objects[1].iter().copied().filter(|h| *h != pipe).collect();
+                if members.is_empty() {
+                    return Err(crate::t!("A spanning label needs at least one further pipe or structure.").into_owned());
+                }
+                let dxf = "AECC_SPANNING_PIPE_LABEL";
+                let (form, style) = network_label_form(&self.tabs[i].scene.session.document, dxf).ok_or_else(|| no_label_form(dxf))?;
+                self.push_undo_snapshot(i, name);
+                let doc = &mut self.tabs[i].scene.session.document;
+                let h = c3d::add_spanning_pipe_label(doc, pipe, &members, style, layer, &form).map_err(refused)?;
+                changes.push((h, ChangeKind::Added));
+                crate::t!("Spanning pipe label added.").into_owned()
+            }
+            "ADDNETWORKPARTPROFLABEL" => {
+                let parts = req.objects[0].clone();
+                let view = *req.objects[1].first().ok_or("no profile view")?;
+                let doc = &self.tabs[i].scene.session.document;
+                let mut plan = Vec::new();
+                for drawn in parts {
+                    // The pipe or structure the drawn part shows: the reference that names one.
+                    let shown = arch(doc, drawn)
+                        .map(|a| a.typed_handles())
+                        .unwrap_or_default()
+                        .into_iter()
+                        .find_map(|r| doc.get_entity(Handle::new(r.0)).and_then(civil_class).filter(|c| matches!(*c, "AECC_PIPE" | "AECC_STRUCTURE")))
+                        .ok_or_else(|| crate::t!("A selected part in the profile view shows no pipe or structure.").into_owned())?;
+                    let dxf = if shown == "AECC_PIPE" { "AECC_PIPE_PROFILE_LABEL" } else { "AECC_STRUCTURE_PROFILE_LABEL" };
+                    let (form, style) = network_label_form(doc, dxf).ok_or_else(|| no_label_form(dxf))?;
+                    plan.push((drawn, dxf, form, style));
+                }
+                if plan.is_empty() {
+                    return Ok(String::new());
+                }
+                self.push_undo_snapshot(i, name);
+                let doc = &mut self.tabs[i].scene.session.document;
+                for (drawn, dxf, form, style) in &plan {
+                    let h = if *dxf == "AECC_PIPE_PROFILE_LABEL" {
+                        c3d::add_pipe_profile_label(doc, *drawn, view, *style, layer, form)
+                    } else {
+                        c3d::add_structure_profile_label(doc, *drawn, view, *style, layer, form)
+                    }
+                    .map_err(refused)?;
+                    changes.push((h, ChangeKind::Added));
+                }
+                crate::tf!("{} network label(s) added.", plan.len()).into_owned()
+            }
             "CREATESITE" => {
                 let description = req.text("description").unwrap_or("").to_owned();
                 let base = next_name(&self.tabs[i].scene.session.document, "AECC_PARCEL", "Site");
@@ -1888,6 +2022,140 @@ impl OpenCADStudio {
         self.push_undo_snapshot(i, "PROPERTIES");
         for h in handles {
             match c3d::set_network_part_name(&mut self.tabs[i].scene.session.document, h, &name) {
+                Err(document::error::DxfError::Parse(message)) => self.command_line.push_error(&message),
+                Err(e) => self.command_line.push_error(&e.to_string()),
+                Ok(()) => {}
+            }
+        }
+        self.tabs[i].dirty = true;
+        self.tabs[i].scene.bump_geometry();
+        self.refresh_properties();
+        iced::Task::none()
+    }
+
+    /// The Slope row of the selected pipes: the typed fall in percent
+    /// (`2`, `2%` or `-1.5 %`), each pipe's start held and its end's
+    /// elevation moved.
+    pub(super) fn commit_pipe_slope(&mut self) -> iced::Task<crate::app::Message> {
+        let i = self.active_tab;
+        let field = crate::entities::civil::PIPE_SLOPE;
+        self.tabs[i].properties.active_field = None;
+        let Some(typed) = self.tabs[i].properties.edit_buf.remove(&crate::ui::properties::FieldKey::Geom(field)) else {
+            return iced::Task::none();
+        };
+        let Some(percent) = typed.trim().trim_end_matches('%').trim().parse::<f64>().ok().filter(|v| v.is_finite()) else {
+            self.command_line.push_error(&crate::t!("Invalid input"));
+            self.refresh_properties();
+            return iced::Task::none();
+        };
+        let handles = self.property_target_handles(i);
+        self.push_undo_snapshot(i, "PROPERTIES");
+        for h in handles {
+            match c3d::set_pipe_slope(&mut self.tabs[i].scene.session.document, h, c3d::PipeSlope::Fall(percent / 100.0)) {
+                Err(document::error::DxfError::Parse(message)) => self.command_line.push_error(&message),
+                Err(e) => self.command_line.push_error(&e.to_string()),
+                Ok(()) => {}
+            }
+        }
+        self.tabs[i].dirty = true;
+        self.tabs[i].scene.bump_geometry();
+        self.refresh_properties();
+        iced::Task::none()
+    }
+
+    /// An insertion-point row of the selected structures (Easting, Northing
+    /// or Elevation): the structure moves, its connected pipes' ends with it.
+    pub(super) fn commit_structure_position(&mut self, field: &'static str) -> iced::Task<crate::app::Message> {
+        use crate::entities::civil as cv;
+        let i = self.active_tab;
+        self.tabs[i].properties.active_field = None;
+        let Some(typed) = self.tabs[i].properties.edit_buf.remove(&crate::ui::properties::FieldKey::Geom(field)) else {
+            return iced::Task::none();
+        };
+        let Some(value) = typed.trim().parse::<f64>().ok().filter(|v| v.is_finite()) else {
+            self.command_line.push_error(&crate::t!("Invalid input"));
+            self.refresh_properties();
+            return iced::Task::none();
+        };
+        let handles = self.property_target_handles(i);
+        self.push_undo_snapshot(i, "PROPERTIES");
+        for h in handles {
+            let doc = &mut self.tabs[i].scene.session.document;
+            let at = match doc.get_entity(h) {
+                Some(EntityType::Extended(x)) => match &x.data {
+                    document::entities::ExtendedEntityData::Arch(a) => a.structure_position(),
+                    _ => None,
+                },
+                _ => None,
+            };
+            let Some(mut at) = at else { continue };
+            match field {
+                cv::STRUCTURE_EASTING => at.x = value,
+                cv::STRUCTURE_NORTHING => at.y = value,
+                _ => at.z = value,
+            }
+            match c3d::set_structure_values(doc, h, &c3d::StructureValuesUpdate { insertion: Some(at), rotation: None }) {
+                Err(document::error::DxfError::Parse(message)) => self.command_line.push_error(&message),
+                Err(e) => self.command_line.push_error(&e.to_string()),
+                Ok(()) => {}
+            }
+        }
+        self.tabs[i].dirty = true;
+        self.tabs[i].scene.bump_geometry();
+        self.refresh_properties();
+        iced::Task::none()
+    }
+
+    /// The Part Size row of the selected pipes: each takes the chosen
+    /// catalog size, its inverts kept.
+    pub(in crate::app) fn write_pipe_part_size(&mut self, size: String) -> iced::Task<crate::app::Message> {
+        let i = self.active_tab;
+        let handles = self.property_target_handles(i);
+        self.push_undo_snapshot(i, "PROPERTIES");
+        for h in handles {
+            match c3d::set_pipe_part_size(&mut self.tabs[i].scene.session.document, h, &size) {
+                Err(document::error::DxfError::Parse(message)) => self.command_line.push_error(&message),
+                Err(e) => self.command_line.push_error(&e.to_string()),
+                Ok(()) => {}
+            }
+        }
+        self.tabs[i].dirty = true;
+        self.tabs[i].scene.bump_geometry();
+        self.refresh_properties();
+        iced::Task::none()
+    }
+
+    /// A size field row of the selected structures (`field` one of
+    /// `STRUCTURE_SIZE_FIELDS`): each takes its family's size with that field
+    /// at `value` (inches) and its other size fields as they are.
+    pub(in crate::app) fn write_structure_part_size(&mut self, field: &'static str, value: String) -> iced::Task<crate::app::Message> {
+        use crate::entities::civil as cv;
+        let i = self.active_tab;
+        let Some(&(code, _, _)) = cv::STRUCTURE_SIZE_FIELDS.iter().find(|f| f.1 == field) else {
+            return iced::Task::none();
+        };
+        let Some(value) = value.trim().trim_end_matches('"').trim().parse::<f64>().ok().filter(|v| v.is_finite()) else {
+            self.command_line.push_error(&crate::t!("Invalid input"));
+            self.refresh_properties();
+            return iced::Task::none();
+        };
+        let handles = self.property_target_handles(i);
+        self.push_undo_snapshot(i, "PROPERTIES");
+        for h in handles {
+            let doc = &mut self.tabs[i].scene.session.document;
+            let size = match doc.get_entity(h) {
+                Some(EntityType::Extended(x)) => match &x.data {
+                    document::entities::ExtendedEntityData::Arch(a) => cv::structure_part_size(a, doc),
+                    _ => None,
+                },
+                _ => None,
+            };
+            let Some((family, mut values)) = size else { continue };
+            match values.iter_mut().find(|v| v.0 == code) {
+                Some(slot) => slot.1 = value,
+                None => continue,
+            }
+            match c3d::set_structure_part_size(doc, h, &family, &values) {
                 Err(document::error::DxfError::Parse(message)) => self.command_line.push_error(&message),
                 Err(e) => self.command_line.push_error(&e.to_string()),
                 Ok(()) => {}

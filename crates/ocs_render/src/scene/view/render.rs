@@ -1461,7 +1461,7 @@ impl Primitive {
             let split_upload = !headless
                 && inner.cached_wire_id == u64::MAX
                 && vp_wires.len() >= 100_000
-                && split_dx12_upload_enabled(device);
+                && split_cold_upload_enabled(device);
             if split_upload {
                 // Retire copies for fills and glyphs while the CPU packs the
                 // wire arena. The first draw still uses the same resources.
@@ -3073,6 +3073,7 @@ fn hash_preview_wires(wires: &[WireModel], h: &mut impl std::hash::Hasher) {
             Arc::as_ptr(&stub.prototype).hash(h);
             stub.delta.map(f64::to_bits).hash(h);
             stub.depth_delta.to_bits().hash(h);
+            stub.linear.map(|rows| rows.map(|row| row.map(f64::to_bits))).hash(h);
         }
     }
 }
@@ -3640,12 +3641,45 @@ pub fn performance_audit_report_gpu_live(pipeline: &crate::scene::pipeline::Mult
     report_gpu_live(pipeline);
 }
 
-/// Separate the three biggest cold-copy batches on DX12. Keep the normal
-/// one-submit path for small views and other backends.
-fn split_dx12_upload_enabled(device: &iced::wgpu::Device) -> bool {
+/// Separate the three biggest cold-copy batches on DX12 and Vulkan. Keep the
+/// normal one-submit path for small views and other backends.
+fn split_cold_upload_enabled(device: &iced::wgpu::Device) -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ENABLED.get_or_init(|| std::env::var_os("OCS_DX12_SPLIT_UPLOAD").as_deref() != Some("0".as_ref()))
-        && device.adapter_info().backend == iced::wgpu::Backend::Dx12
+        && splits_cold_uploads(device.adapter_info().backend)
+}
+
+/// The backends whose cold uploads go in several submissions.
+///
+/// Each submission lets wgpu take back the staging of the copies before it.
+/// In one, the staging of every viewport a sheet uploads is alive at once.
+/// Vulkan allocates staging where the CPU can write, and with a resizable
+/// BAR that is video memory: a sheet of 23 viewports held 2.4 GB more of it
+/// and ran an 8 GB card out of memory; every frame after that failed.
+fn splits_cold_uploads(backend: iced::wgpu::Backend) -> bool {
+    matches!(backend, iced::wgpu::Backend::Dx12 | iced::wgpu::Backend::Vulkan)
+}
+
+#[cfg(test)]
+mod cold_upload_split_tests {
+    use super::*;
+    use iced::wgpu::Backend;
+
+    #[test]
+    fn a_vulkan_cold_upload_goes_in_several_submissions() {
+        // In one submission, every staging copy of a sheet's viewports was
+        // alive at once. On Vulkan that staging can sit in video memory, and
+        // a sheet of 23 viewports ran an 8 GB card out of it.
+        assert!(splits_cold_uploads(Backend::Vulkan));
+        assert!(splits_cold_uploads(Backend::Dx12));
+    }
+
+    #[test]
+    fn the_other_backends_keep_one_submission() {
+        for backend in [Backend::Metal, Backend::Gl, Backend::BrowserWebGpu, Backend::Noop] {
+            assert!(!splits_cold_uploads(backend), "{backend:?}");
+        }
+    }
 }
 
 fn frame_memory_enabled() -> bool {
@@ -4333,11 +4367,14 @@ impl Scene {
         let normalized = reference.replace('\\', "/");
         let source = std::path::PathBuf::from(&normalized);
         let mut candidates = Vec::new();
-        if source.is_absolute() {
+        let allowed = crate::servers::allowed(reference);
+        if source.is_absolute() && allowed {
             candidates.push(source.clone());
         }
         if let Some(base) = self.models.material_base_dir.as_deref() {
-            candidates.push(base.join(&source));
+            if allowed {
+                candidates.push(base.join(&source));
+            }
             if let Some(name) = source.file_name() {
                 candidates.push(base.join(name));
                 for folder in [
@@ -4376,11 +4413,14 @@ impl Scene {
             }
             let source = std::path::PathBuf::from(reference.replace('\\', "/"));
             let mut candidates = Vec::new();
-            if source.is_absolute() {
+            let allowed = crate::servers::allowed(reference);
+            if source.is_absolute() && allowed {
                 candidates.push(source.clone());
             }
             if let Some(base) = self.models.material_base_dir.as_deref() {
-                candidates.push(base.join(&source));
+                if allowed {
+                    candidates.push(base.join(&source));
+                }
                 if let Some(name) = source.file_name() {
                     candidates.push(base.join(name));
                     for folder in [
@@ -7956,6 +7996,28 @@ mod layer0_inherit_tests {
     }
 
     #[test]
+    fn backgrounds_and_light_files_on_a_server_wait_until_it_is_allowed() {
+        let folder = tempfile::tempdir().unwrap();
+        let picture = image::RgbaImage::from_pixel(2, 2, image::Rgba([1, 2, 3, 255]));
+        picture.save(folder.path().join("a.png")).unwrap();
+        std::fs::write(
+            folder.path().join("a.ies"),
+            "IESNA:LM-63-1995\nTILT=NONE\n1 1000 1 3 1 1 1 0 0 0\n1 1 1\n0 45 90\n0\n900 500 10\n",
+        )
+        .unwrap();
+        let Some(share) = crate::servers::for_tests::Share::of(folder.path()) else {
+            return;
+        };
+        let (image, light) = (share.path("a.png"), share.path("a.ies"));
+        let scene = Scene::new();
+        assert!(scene.resolve_background_image_uncached(&image).is_none());
+        assert!(scene.photometric_web_profile(&light).is_none());
+        share.allow();
+        assert!(scene.resolve_background_image_uncached(&image).is_some());
+        assert!(scene.photometric_web_profile(&light).is_some());
+    }
+
+    #[test]
     fn background_image_cache_correctness() {
         let scene = Scene::new();
         // Empty reference returns None immediately without caching
@@ -8151,8 +8213,9 @@ fn edge_outline(name: String, points: Vec<[f64; 3]>, tint: [f32; 4], selected: b
 /// own outline, built once for every reference that shares its geometry, and
 /// a stub that moves it. The GPU draws such stubs as instances of the one
 /// outline, as it draws the references themselves, instead of each reference
-/// carrying a copy of every edge point (#1872). `None` when the solid is not
-/// a block's, or the reference turns, scales or mirrors it.
+/// carrying a copy of every edge point (#1872). A reference that turns,
+/// scales or mirrors the solid gives the stub that turn as well. `None` when
+/// the solid is not a block's, or its transform is not a placement.
 fn moved_edge_outline(
     set: &crate::scene::model::mesh_model::MeshLodSet,
     prototypes: &mut rustc_hash::FxHashMap<(usize, bool, Option<i32>), Arc<Vec<WireModel>>>,
@@ -8163,7 +8226,7 @@ fn moved_edge_outline(
     selected: bool,
 ) -> Option<WireModel> {
     let source = set.instance_source.as_ref()?;
-    let delta = translation_only(set.instance_transform.as_ref()?)?;
+    let (delta, linear) = placement(set.instance_transform.as_ref()?)?;
     if source.edge_verts.len() < 2 {
         return None;
     }
@@ -8188,22 +8251,37 @@ fn moved_edge_outline(
             prototype: Arc::clone(prototype),
             delta,
             depth_delta: 0.0,
+            linear,
         },
     )));
     Some(stub)
 }
 
-/// The move of a transform that only moves.
-fn translation_only(transform: &document::types::Transform) -> Option<[f64; 3]> {
+/// The move of a placement transform and its turn (scale, mirror) as rows,
+/// `None` for a plain move. `None` altogether for a projection or a transform
+/// that flattens.
+fn placement(transform: &document::types::Transform) -> Option<([f64; 3], Option<[[f64; 3]; 3]>)> {
     let m = &transform.matrix.m;
+    if m[3] != [0.0, 0.0, 0.0, 1.0] {
+        return None;
+    }
+    let delta = [m[0][3], m[1][3], m[2][3]];
+    let rows: [[f64; 3]; 3] =
+        std::array::from_fn(|row| std::array::from_fn(|column| m[row][column]));
+    if !delta.iter().chain(rows.iter().flatten()).all(|value| value.is_finite()) {
+        return None;
+    }
     let identity = (0..3).all(|row| {
         (0..3).all(|column| {
             let expected = if row == column { 1.0 } else { 0.0 };
-            (m[row][column] - expected).abs() <= 1e-12
+            (rows[row][column] - expected).abs() <= 1e-12
         })
-    }) && m[3] == [0.0, 0.0, 0.0, 1.0];
-    let delta = [m[0][3], m[1][3], m[2][3]];
-    (identity && delta.iter().all(|value| value.is_finite())).then_some(delta)
+    });
+    if identity {
+        return Some((delta, None));
+    }
+    let determinant = glam::DMat3::from_cols_array_2d(&rows).determinant();
+    (determinant.abs() > 1e-18).then_some((delta, Some(rows)))
 }
 
 /// `inners[slot]` to update, and the slot whose wire arena it draws when that

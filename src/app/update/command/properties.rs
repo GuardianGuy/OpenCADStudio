@@ -364,6 +364,12 @@ impl OpenCADStudio {
         if matches!(field, crate::entities::civil::PARCEL_STYLE | crate::entities::civil::PARCEL_AREA_LABEL_STYLE | crate::entities::civil::PARCEL_PINNED | crate::entities::civil::PARCEL_SHOW_TOOLTIPS) {
             return self.write_parcel_property(field, value);
         }
+        if field == crate::entities::civil::PIPE_PART_SIZE {
+            return self.write_pipe_part_size(value);
+        }
+        if crate::entities::civil::STRUCTURE_SIZE_FIELDS.iter().any(|f| f.1 == field) {
+            return self.write_structure_part_size(field, value);
+        }
         let value = if field == "transparency" {
             let Some(transparency) =
                 crate::scene::creation_style::parse_current_transparency(&value)
@@ -1895,6 +1901,12 @@ impl OpenCADStudio {
         }
         if field == crate::entities::civil::NETWORK_PART_NAME {
             return self.commit_network_part_name();
+        }
+        if [crate::entities::civil::STRUCTURE_EASTING, crate::entities::civil::STRUCTURE_NORTHING, crate::entities::civil::STRUCTURE_ELEVATION].contains(&field) {
+            return self.commit_structure_position(field);
+        }
+        if field == crate::entities::civil::PIPE_SLOPE {
+            return self.commit_pipe_slope();
         }
         if field == crate::entities::civil::PARCEL_NUMBER_FIELD {
             return self.commit_parcel_number();

@@ -271,6 +271,7 @@ impl OpenCADStudio {
     ) -> Task<Message> {
         let name = path_to_block_name(&request.path);
         let full = crate::modules::insert::xattach::resolve_xref_store_path(&request.path, None);
+        crate::servers::allow_chosen(std::path::Path::new(&full));
         let host = self.tabs[i].current_path.clone();
         if let Some(host) = host.as_deref() {
             if crate::modules::insert::xattach::is_self_attach(host, &full, host.parent()) {
@@ -630,6 +631,7 @@ impl OpenCADStudio {
         self.refresh_xref_report(i);
     }
 
+    #[cfg(test)]
     pub(super) fn place_ifc_slice(
         &mut self,
         i: usize,
@@ -637,7 +639,23 @@ impl OpenCADStudio {
         view: &crate::io::xref::ifc_slice::View,
         read: crate::io::xref::XrefRead,
     ) {
-        let mut insert = document::entities::Insert::new("", document::types::Vector3::ZERO);
+        self.place_ifc_at(i, path, view, read, [0., 0.], 0.);
+    }
+
+    pub(super) fn place_ifc_at(
+        &mut self,
+        i: usize,
+        path: &std::path::Path,
+        view: &crate::io::xref::ifc_slice::View,
+        read: crate::io::xref::XrefRead,
+        point: [f64; 2],
+        rotation: f64,
+    ) {
+        let mut insert = document::entities::Insert::new(
+            "",
+            document::types::Vector3::new(point[0], point[1], 0.),
+        );
+        insert.rotation = rotation;
         view.set_on_insert(&mut insert);
         let request = XrefAttachRequest {
             path: path.to_string_lossy().into_owned(),

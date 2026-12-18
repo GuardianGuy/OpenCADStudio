@@ -432,6 +432,9 @@ pub(super) struct DocumentTab {
     /// Interactive 3-D orbit mode. While active, a left-button drag follows
     /// the same camera-orbit path as Shift + middle-button drag.
     pub(super) orbit_mode: bool,
+    /// Servers that this drawing has already asked about: see
+    /// `server_prompt.rs`.
+    pub(super) servers_asked: rustc_hash::FxHashSet<String>,
     /// The 2D lock (PLANLOCK) of this document's view: see `plan_lock.rs`.
     pub(super) plan_lock: super::plan_lock::TabPlanLock,
     /// Interactive ZOOM Dynamic mode. A left drag pans horizontally and zooms
@@ -1058,6 +1061,7 @@ impl DocumentTab {
             pan_mode: false,
             orbit_mode: false,
             plan_lock: Default::default(),
+            servers_asked: Default::default(),
             zoom_dynamic_mode: false,
             plugin_state: HashMap::new(),
             suspended_cmd: None,
@@ -1100,9 +1104,26 @@ impl DocumentTab {
         for tile in self.scene.view_state.model_tiles.borrow_mut().iter_mut() {
             tile.plan_lock = Default::default();
         }
+        self.servers_asked.clear();
         self.document_generation = self.document_generation.wrapping_add(1);
         self.ifccad_session = ifccad_session;
         self.document_opened_pending = true;
+    }
+
+    /// Automation replaces the document in place without installing the GUI
+    /// open worker's caches. A handle can recur in an unrelated drawing.
+    pub(super) fn reset_automated_drawing_references(&mut self) {
+        self.xref_unloaded =
+            crate::io::xref_model::UnloadSet::from_document(&self.scene.session.document);
+        self.xref_relative_on_save.clear();
+        self.xref_stat_cache = Default::default();
+        self.xref_notified.clear();
+        self.xref_missing = 0;
+        self.xref_report.clear();
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.ifc_reload_cache = Default::default();
+        }
     }
 
     /// A fresh drawing replaced this tab's content in place, without a file

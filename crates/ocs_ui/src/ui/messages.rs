@@ -320,6 +320,8 @@ pub enum ModalKind {
     Purge,
     DrawingProperties,
     GeographicLocation,
+    /// REVIEWNOTE: a review note's conversation.
+    ReviewNote,
     SelectSimilarSettings,
     BlockSaveAs,
     BlockVisibility,
@@ -329,6 +331,8 @@ pub enum ModalKind {
     Recovery,
     /// Fonts referenced by the drawing are missing on this machine.
     MissingFonts,
+    /// References of the drawing are on a server that is not allowed yet.
+    ServerPrompt,
     RecoveryPrompt,
     /// The recovery copies (`.sv$`) of drawings a session that ended left
     /// unsaved: open or delete each (DRAWINGRECOVERY, #5064).
@@ -341,6 +345,8 @@ pub enum ModalKind {
     ArrayClassic,
     /// CONFORMSURFACE: the surface conformance report's settings.
     ConformSurface,
+    /// CREATECOMPOSITESURFACE: a composite surface's sources and method.
+    CompositeSurface,
     /// CONFORMSTRING: the string conformance report's settings.
     ConformString,
     /// CONFORMDRAINAGE: the drainage conformance report's settings.
@@ -888,7 +894,8 @@ impl ModalKind {
             | K::SheetSet
             | K::PluginDialog
             | K::ExtractionOutdated
-            | K::DataExtractionUnsaved => ToolScope::App,
+            | K::DataExtractionUnsaved
+            | K::ServerPrompt => ToolScope::App,
             #[cfg(not(target_arch = "wasm32"))]
             K::FileInUse | K::ExternalChange => ToolScope::App,
             #[cfg(target_arch = "wasm32")]
@@ -925,7 +932,8 @@ impl ModalKind {
             | K::TraverseNotice
             | K::TraverseUnsaved
             | K::TraverseAdjust
-            | K::DataExtractionUnsaved => true,
+            | K::DataExtractionUnsaved
+            | K::ServerPrompt => true,
             #[cfg(not(target_arch = "wasm32"))]
             K::FileInUse | K::ExternalChange => true,
             _ => false,
@@ -2545,6 +2553,36 @@ pub enum WindowMsg {
     Opened(window::Id, f32, f32),
     /// The user clicked the title-bar ✕ (fires before the window closes).
     CloseRequested(window::Id),
+    /// Whether the Wayland compositor advertised `xdg-toplevel-drag-v1`.
+    #[cfg(not(target_arch = "wasm32"))]
+    WaylandToplevelDragSupported(bool),
+    /// A platform drag-and-drop session entered `window`.
+    #[cfg(not(target_arch = "wasm32"))]
+    DragEntered {
+        window: window::Id,
+        mime_types: Vec<String>,
+        position: iced::Point,
+    },
+    /// A platform drag-and-drop session moved within `window`.
+    #[cfg(not(target_arch = "wasm32"))]
+    DragMoved {
+        window: window::Id,
+        position: iced::Point,
+    },
+    /// A platform drag-and-drop session left `window`.
+    #[cfg(not(target_arch = "wasm32"))]
+    DragLeft(window::Id),
+    /// A platform drag-and-drop payload was dropped onto `window`.
+    #[cfg(not(target_arch = "wasm32"))]
+    DragDropped {
+        window: window::Id,
+        mime: String,
+        data: Vec<u8>,
+        position: iced::Point,
+    },
+    /// A drag session started via `iced::window::start_drag` finished.
+    #[cfg(not(target_arch = "wasm32"))]
+    DragFinished(window::DragOutcome),
 }
 
 /// Picking a dynamic block's visibility state or lookup entry: the messages it sends the application.
@@ -2619,6 +2657,12 @@ pub enum SelectionEditMsg {
 /// A drawing opened, dropped, made from a template or cleared: the messages it sends the application.
 #[derive(Debug, Clone)]
 pub enum DocumentFileMsg {
+    /// A file is being dragged over the window (desktop).
+    #[cfg(not(target_arch = "wasm32"))]
+    FileHovered(iced::window::Id),
+    /// A dragged file left the window without being dropped (desktop).
+    #[cfg(not(target_arch = "wasm32"))]
+    FilesHoveredLeft(iced::window::Id),
     /// A file was dragged from the desktop and dropped on the window (#344).
     FileDropped(std::path::PathBuf),
     FileOpened(u64, crate::loader::OpenDrawingResult),

@@ -13,6 +13,7 @@ pub mod edit_lock;
 // inside is wasm-only.
 pub mod brep_build;
 pub use crate::catalog::crs;
+pub mod drawing_servers;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod dsd;
 pub mod fbx;
@@ -1125,6 +1126,45 @@ pub fn normalize_block_origins(doc: &mut Document) {
         if let Some(record) = doc.block_records.get_mut(&name) {
             record.base_point = Vector3::ZERO;
         }
+        shift_reference_clips(doc, &name, offset);
+    }
+}
+
+/// An XCLIP boundary ends in its block's coordinates, so it follows the
+/// block's contents when they move to a zero origin (#5201).
+fn shift_reference_clips(doc: &mut Document, block: &str, offset: document::types::Vector3) {
+    use document::objects::ObjectType;
+    let entry = |doc: &Document, dict: document::types::Handle, key: &str| {
+        let entries = match doc.objects.get(&dict)? {
+            ObjectType::Dictionary(d) => &d.entries,
+            ObjectType::DictionaryWithDefault(d) => &d.entries,
+            _ => return None,
+        };
+        entries
+            .iter()
+            .find(|(k, _)| k.trim().eq_ignore_ascii_case(key))
+            .map(|(_, h)| *h)
+    };
+    let filters: Vec<_> = doc
+        .entities()
+        .filter_map(|entity| match entity {
+            document::EntityType::Insert(insert)
+                if insert.block_name.eq_ignore_ascii_case(block) =>
+            {
+                let xdict = insert.common.xdictionary_handle.filter(|h| !h.is_null())?;
+                let filter = entry(doc, xdict, "ACAD_FILTER")?;
+                entry(doc, filter, "SPATIAL")
+            }
+            _ => None,
+        })
+        .collect();
+    for handle in filters {
+        if let Some(ObjectType::SpatialFilter(filter)) = doc.objects.get_mut(&handle) {
+            let m = &mut filter.inverse_block_transform.m;
+            m[0][3] += offset.x;
+            m[1][3] += offset.y;
+            m[2][3] += offset.z;
+        }
     }
 }
 
@@ -1233,7 +1273,9 @@ fn resolve_raster_image_paths(doc: &mut Document, base_dir: Option<&Path>) {
     // next to its PDF finds it even when the stored relative path is stale.
     for o in doc.objects.values_mut() {
         if let ObjectType::UnderlayDefinition(def) = o {
-            if def.file_path.trim().is_empty() {
+            // A path on a server that is not allowed stays as it is: a file of
+            // the same name beside the drawing must not replace it.
+            if def.file_path.trim().is_empty() || !crate::servers::allowed(&def.file_path) {
                 continue;
             }
             if let Some(resolved) = resolve_image_file(&def.file_path, base_dir) {
@@ -1584,6 +1626,33 @@ impl MTextTargetLoss {
     }
 }
 
+/// The warning for review notes when `ext` at `version` has no multiline
+/// attribute: the writer then keeps each conversation as a single-line
+/// attribute, its line breaks as paragraph codes, which other programs show
+/// on one line. DWG has multiline attributes from 2018, DXF from 2000 (it
+/// writes them as one attribute per line). Pinned by
+/// `review_note_save_loss_tests`.
+pub fn review_note_losses_on_save(
+    doc: &document::Document,
+    ext: &str,
+    version: document::DxfVersion,
+) -> Option<String> {
+    let multiline = match ext {
+        "dwg" | "dwt" => version >= document::DxfVersion::AC1032,
+        "dxf" => version >= document::DxfVersion::AC1015,
+        _ => return None,
+    };
+    if multiline {
+        return None;
+    }
+    let (_, block) = ocs_session::review_notes::note_block(doc)?;
+    let count = doc
+        .entities()
+        .filter(|e| matches!(e, document::EntityType::Insert(i) if i.block_name.eq_ignore_ascii_case(&block)))
+        .count();
+    (count > 0).then(|| crate::tr!("review-note-dialog", "save-loss", count = count.to_string()))
+}
+
 /// How many MTEXT objects, in any space or block definition, would lose each
 /// [`MTextTargetLoss`] when written as a `target_version` DWG or DXF.
 pub fn mtext_losses_on_save(
@@ -1646,6 +1715,8 @@ impl From<String> for OpenAttemptFailure {
 
 #[cfg(test)]
 mod mtext_save_loss_tests;
+#[cfg(test)]
+mod review_note_save_loss_tests;
 
 mod backup;
 pub use backup::{backup_folder, set_backup_folder, write_backup};

@@ -415,7 +415,24 @@ impl OpenCADStudio {
 impl OpenCADStudio {
     pub(super) fn update_document_file(&mut self, msg: DocumentFileMsg) -> Task<Message> {
         match msg {
+            #[cfg(not(target_arch = "wasm32"))]
+            DocumentFileMsg::FileHovered(win_id) => {
+                self.windows.file_drop_hover_window = Some(win_id);
+                Task::none()
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            DocumentFileMsg::FilesHoveredLeft(win_id) => {
+                if self.windows.file_drop_hover_window == Some(win_id) {
+                    self.windows.file_drop_hover_window = None;
+                }
+                Task::none()
+            }
             DocumentFileMsg::FileDropped(path) => {
+                #[cfg(not(target_arch = "wasm32"))]
+                {
+                    self.windows.file_drop_hover_window = None;
+                }
+                crate::servers::allow_chosen(&path);
                 // Desktop drag & drop (#344): accept the formats the Open
                 // dialog accepts — a drop has no picker filter, so anything
                 // else reports instead of failing silently in the parser.
@@ -1452,6 +1469,7 @@ impl OpenCADStudio {
         path: std::path::PathBuf,
         reader: fn(std::path::PathBuf) -> Result<(std::path::PathBuf, u32, u32), String>,
     ) -> Task<Message> {
+        crate::servers::allow_chosen(&path);
         let tab = &self.tabs[self.active_tab];
         let (tab_id, generation) = (tab.id, tab.document_generation);
         self.file_jobs.pending_image_reads += 1;
@@ -1852,6 +1870,21 @@ impl OpenCADStudio {
                             if let Some(found) = entry.found_at.clone() {
                                 let is_dwg = found.to_ascii_lowercase().ends_with(".dwg")
                                     || found.to_ascii_lowercase().ends_with(".dxf");
+                                #[cfg(not(target_arch = "wasm32"))]
+                                if !is_dwg
+                                    && !crate::modules::insert::xattach::is_reference_document(
+                                        std::path::Path::new(&found),
+                                    )
+                                {
+                                    self.command_line.push_error(
+                                        crate::tf!(
+                                            "XOPEN: \"{}\" is not opened: it is not an image, PDF or other reference file, and it can be a program.",
+                                            found
+                                        )
+                                        .as_ref(),
+                                    );
+                                    return Task::none();
+                                }
                                 self.command_line.push_output(
                                     crate::tf!("XOPEN: opening \"{}\".", found).as_ref(),
                                 );
@@ -1861,7 +1894,10 @@ impl OpenCADStudio {
                                     ));
                                 } else {
                                     #[cfg(not(target_arch = "wasm32"))]
-                                    let _ = open::that_detached(&found);
+                                    return crate::sys::open_local_path(
+                                        std::path::Path::new(&found),
+                                        self.windows.main_window,
+                                    );
                                 }
                             } else {
                                 self.command_line.push_error(

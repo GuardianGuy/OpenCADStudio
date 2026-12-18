@@ -1098,9 +1098,16 @@ impl OpenCADStudio {
         let mut timing = BoxSelectTiming::default();
         let t_sel = crate::perf::enabled().then(Instant::now);
         let rect = [a.x.min(p.x), a.y.min(p.y), a.x.max(p.x), a.y.max(p.y)];
-        let mut area_candidates = self.tabs[i]
-            .scene
-            .interaction_box_candidates(all_wires, world_aabb, rect, view_rot, eye, bounds);
+        let (mut area_candidates, mut caught_copies) = if crossing {
+            self.tabs[i].scene.interaction_crossing_box_candidates(
+                all_wires, world_aabb, rect, view_rot, eye, bounds,
+            )
+        } else {
+            let candidates = self.tabs[i]
+                .scene
+                .interaction_box_candidates(all_wires, world_aabb, rect, view_rot, eye, bounds);
+            (candidates, Vec::new())
+        };
         timing.candidates = elapsed(t_sel);
         let t_hit = crate::perf::enabled().then(Instant::now);
         let scene = &self.tabs[i].scene;
@@ -1112,6 +1119,9 @@ impl OpenCADStudio {
             candidate_handles
                 .as_mut()?
                 .retain(|handle| only.contains(handle));
+        }
+        if let Some(only) = only {
+            caught_copies.retain(|handle| only.contains(handle));
         }
         timing.handles = elapsed(t_hit);
         let mut handles: Vec<Handle> =
@@ -1128,6 +1138,13 @@ impl OpenCADStudio {
                 .into_iter()
                 .filter_map(Scene::handle_from_wire_name)
                 .collect();
+        // Block copies the crossing box holds whole were caught before
+        // their wires were expanded.
+        if !caught_copies.is_empty() {
+            let hit: rustc_hash::FxHashSet<Handle> = handles.iter().copied().collect();
+            caught_copies.retain(|handle| !hit.contains(handle));
+            handles.append(&mut caught_copies);
+        }
         timing.wires = elapsed(t_hit);
         handles.extend(scene::pick::hit_test::box_hit_hatch(
             a,
@@ -1150,6 +1167,10 @@ impl OpenCADStudio {
             candidate_handles.as_ref(),
         ));
         timing.hatch = elapsed(t_hit);
+        // A crossing box has already caught what its edges reach; those
+        // solids need no second test against their triangles (#1872).
+        let caught: Option<rustc_hash::FxHashSet<Handle>> =
+            crossing.then(|| handles.iter().copied().collect());
         handles.extend(scene.mesh_box_hit(
             a,
             p,
@@ -1157,7 +1178,7 @@ impl OpenCADStudio {
             view_rot,
             eye,
             bounds,
-            candidate_handles.as_ref(),
+            caught.as_ref(),
         ));
         handles.extend(scene.block_mesh_box_hit(
             a,
@@ -1166,7 +1187,7 @@ impl OpenCADStudio {
             view_rot,
             eye,
             bounds,
-            candidate_handles.as_ref(),
+            caught.as_ref(),
         ));
         // Reference-only entities (API v9) are plugin-owned display geometry:
         // a box/window selection must not pick them.

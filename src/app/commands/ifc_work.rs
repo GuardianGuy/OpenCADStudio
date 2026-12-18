@@ -154,6 +154,7 @@ impl OpenCADStudio {
         keys: Option<Vec<u64>>,
         picked: Selection,
     ) -> Option<Task<Message>> {
+        self.check_servers_again(self.active_tab);
         let tab = &self.tabs[self.active_tab];
         let base = tab.current_path.as_deref()?.parent()?.to_path_buf();
         let doc = &tab.scene.session.document;
@@ -354,21 +355,31 @@ impl OpenCADStudio {
                 Ok((name, view, snapshot))
             },
             move |app, i, result| {
-                if !app.window_read_current(ticket, IfcPlan) || app.active_modal != Some(IfcPlan) {
+                if !app.window_read_current(ticket, IfcPlan) {
                     return;
                 }
                 let Some(state) = app.dialogs.import_dialogs.ifc_plan.as_mut() else {
                     return;
                 };
+                if app.active_modal != Some(IfcPlan) && state.picked.is_none() {
+                    return;
+                }
                 state.pending = false;
                 let (candidate, (name, view, snapshot)) = match result {
                     Ok(value) => value,
                     Err(error) => {
                         state.error = Some(error);
+                        app.report_ifc_pick_error();
                         return;
                     }
                 };
-                app.close_active_modal();
+                let (Some([x, y]), Some(degrees)) =
+                    (state.position(), state.options.rotation_degrees())
+                else {
+                    return;
+                };
+                app.dialogs.import_dialogs.previous_ifc_plan = state.previous();
+                app.finish_ifc_dialog();
                 app.push_undo_snapshot(i, "XATTACH");
                 ifc_slice::continuity::transaction::commit_candidate(
                     &mut app.tabs[i].scene.session.document,
@@ -378,7 +389,8 @@ impl OpenCADStudio {
                     app.tabs[i].xref_relative_on_save.insert(name.clone());
                 }
                 let mut insert =
-                    document::entities::Insert::new(&name, document::types::Vector3::ZERO);
+                    document::entities::Insert::new(&name, document::types::Vector3::new(x, y, 0.));
+                insert.rotation = degrees.to_radians();
                 view.set_on_insert(&mut insert);
                 app.refresh_layer_panel();
                 let _ =
