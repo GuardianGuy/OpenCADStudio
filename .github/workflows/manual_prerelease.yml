@@ -466,6 +466,7 @@ jobs:
           TARGET: ${{ matrix.target }}
           OCS_PRODUCT_VERSION: ${{ env.RELEASE_TAG }}
         run: |
+          $OCS_PRODUCT_VERSION = $OCS_PRODUCT_VERSION.Substring(1)
           cargo build --locked --release --target "$TARGET"
           cargo build --locked --release --target "$TARGET" -p dwg-thumbnailer-win
           # Later steps read the build from the host layout.
