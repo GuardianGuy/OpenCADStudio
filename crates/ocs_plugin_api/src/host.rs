@@ -509,6 +509,69 @@ pub enum TableOperation {
         pvis: Vec<[f64; 2]>,
         curves: Vec<CivilProfileCurve>,
     },
+    /// Give the group called `name` the name `new_name`; an unnamed group
+    /// (`*A1`) given a name becomes a named one. Refused for an unknown
+    /// group, a name AutoCAD would not accept or one another group has.
+    /// Returns the group's handle (API v76).
+    GroupRename { name: String, new_name: String },
+    /// Give the civil surface `surface` (TIN, grid or volume) the surface
+    /// style `style` (an `AECC_SURFACE_STYLE` of the drawing). Its geometry,
+    /// definitions, analysis, name and layer stay. One undo step; returns
+    /// `surface` (API v77).
+    CivilSurfaceStyleSet { surface: Handle, style: Handle },
+    /// Set the minor and major contour intervals of the surface style
+    /// `style`; every surface with the style follows. The major interval is
+    /// a whole number of minor ones. One undo step; returns `style` (API v77).
+    CivilSurfaceContourIntervalsSet {
+        style: Handle,
+        minor: f64,
+        major: f64,
+    },
+    /// Show or hide components of the surface style `style` in plan, each
+    /// by its index in the plan list (0 points, 1 triangles, 2 border,
+    /// 3 major contours, 4 minor contours, 5 user contours, 6 gridded,
+    /// 7 directions, 8 elevations, 9 slopes, 10 slope arrows,
+    /// 11 watersheds). Their colours, layers and linetypes stay. One undo
+    /// step; returns `style` (API v77).
+    CivilSurfaceStyleComponentsSet {
+        style: Handle,
+        shown: Vec<(u16, bool)>,
+    },
+    /// Add a copy of the civil style `style` named `name` to its collection,
+    /// as Civil 3D's Copy does: alignment, profile, profile view, section
+    /// view, band set, code set, surface, corridor and assembly styles.
+    /// Refused for another kind, an empty name or one the collection has.
+    /// One undo step; returns the copy's handle (API v80).
+    CivilStyleDuplicate { style: Handle, name: String },
+    /// [`TableOperation::CivilAlignmentCreate`] with station equations
+    /// (#5341). Each equation stands at `along`, the length along the
+    /// alignment from its first vertex (not a station), and makes the
+    /// stations ahead of it count from `ahead`, up or down. `along` values
+    /// increase and lie inside the alignment, not at an end; the first
+    /// vertex keeps `start_station`. Refused as a whole, with nothing
+    /// written, when an equation cannot be placed. One undo step; returns
+    /// the alignment's handle (API v83).
+    CivilAlignmentCreateWithEquations {
+        name: String,
+        layer: String,
+        start_station: f64,
+        vertices: Vec<[f64; 2]>,
+        first_arc: Option<[f64; 2]>,
+        curves: Vec<CivilAlignmentCurve>,
+        equations: Vec<CivilStationEquation>,
+    },
+}
+
+/// A station equation of
+/// [`TableOperation::CivilAlignmentCreateWithEquations`].
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct CivilStationEquation {
+    /// Length along the alignment from its first vertex.
+    pub along: f64,
+    /// The station the alignment counts from there on.
+    pub ahead: f64,
+    /// Whether the stations ahead go up (`true`) or down.
+    pub increasing: bool,
 }
 
 /// The vertical curve at an inner PVI, in
@@ -2115,6 +2178,21 @@ pub struct PluginGripBased {
     pub drafting_base: Option<[f64; 3]>,
 }
 
+/// Where [`HostApi::set_draw_order`] puts entities in their space's draw
+/// order (API v81, additive).
+///
+/// `Front` and `Back` move them past every other entity of the space;
+/// `Above` and `Under` place them just above the topmost, or just under the
+/// lowest, of the named reference entities. The moved entities keep their
+/// order among themselves.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum DrawOrderPlacement {
+    Front,
+    Back,
+    Above(Vec<Handle>),
+    Under(Vec<Handle>),
+}
+
 /// A plugin-declared custom grip point (API v11).
 ///
 /// The whole batch passed to
@@ -2578,6 +2656,11 @@ pub trait HostApi {
 
     /// Set a named host setting without re-entering command dispatch.
     /// Returns the effective value after validation and normalization.
+    ///
+    /// The desktop host sets `CLAYER`, `SNAPANG` (degrees) and what the next
+    /// `HATCH` starts with: `HPNAME` (a pattern name, refused when the pattern
+    /// file lacks it), `HPSCALE` (positive) and `HPANG` (degrees). All three
+    /// are read back by `system_variable` too.
     fn set_system_variable(
         &mut self,
         _name: &str,
@@ -3540,6 +3623,24 @@ pub trait HostApi {
         _grips: Vec<PluginGripBased>,
     ) -> Result<(), String> {
         Err("Grips with a drafting base are not supported by this host".to_owned())
+    }
+
+    /// Change where `handles` draw among the entities of their space (API
+    /// v81, additive), as the draw order command does: a plugin keeps a
+    /// symbol above the lines it sits on after it rewrites those lines.
+    ///
+    /// The order is written to the drawing, so it saves and reopens. A
+    /// change inside a plugin-opened `push_undo` scope joins it; a call with
+    /// no scope open is one undo step of its own. An unknown handle, or no
+    /// usable reference for `Above` / `Under`, is refused before anything
+    /// changes. The default refuses with a reason, so a host that does not
+    /// implement it keeps compiling.
+    fn set_draw_order(
+        &mut self,
+        _handles: &[Handle],
+        _placement: DrawOrderPlacement,
+    ) -> Result<(), String> {
+        Err("Draw order is not supported by this host".to_owned())
     }
 }
 

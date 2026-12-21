@@ -76,6 +76,15 @@ pub(crate) fn is_modal_blocked_key_msg(msg: &Message) -> bool {
     )
 }
 
+#[inline]
+pub(in crate::app) fn unwrap_doc_window(msg: &Message) -> &Message {
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Message::DocWindow(_, inner) = msg {
+        return inner.as_ref();
+    }
+    msg
+}
+
 /// An arrow key for a dialog list: its direction, and whether Shift is held.
 /// A key comes as a frame's `ArrowKeyPressed` or as a shortcut name.
 fn list_arrow(msg: &Message) -> Option<(ArrowKey, bool)> {
@@ -104,7 +113,7 @@ fn list_arrow(msg: &Message) -> Option<(ArrowKey, bool)> {
 }
 
 fn perf_message_label(msg: &Message) -> &'static str {
-    match msg {
+    match unwrap_doc_window(msg) {
         Message::Viewport(ViewportMsg::LeftPressAt(_))
         | Message::Viewport(ViewportMsg::LeftPress)
         | Message::Pane(PaneMsg::Press(_))
@@ -317,6 +326,8 @@ impl OpenCADStudio {
         use super::ModalKind::*;
         let mut back_to_surface = false;
         let mut back_to_traverse = false;
+        let mut back_to_grading = false;
+        let mut grading_surface_closed = false;
         #[cfg(not(target_arch = "wasm32"))]
         if self.active_modal == Some(DocxDrop) {
             self.dialogs.import_dialogs.docx_drop = None;
@@ -324,6 +335,9 @@ impl OpenCADStudio {
         #[cfg(not(target_arch = "wasm32"))]
         if self.active_modal == Some(SpreadsheetDrop) {
             self.dialogs.import_dialogs.spreadsheet_drop = None;
+        }
+        if self.active_modal == Some(ShrinkWrap) {
+            self.shrink_wrap_closed();
         }
         if self.active_modal == Some(IfccadAlphaWarning) {
             self.pending.pending_ifccad_alpha_save = None;
@@ -567,6 +581,8 @@ impl OpenCADStudio {
             Some(TraverseNotice) => {
                 self.palettes.traverse_notice = None;
                 back_to_traverse = self.palettes.traverse_adjust.is_some();
+                // A grading message closes onto the window it leads to.
+                back_to_grading = !self.dialogs.grading_dialogs.windows.is_empty();
             }
             Some(TraverseAdjust) => {
                 self.palettes.traverse_adjust = None;
@@ -581,7 +597,12 @@ impl OpenCADStudio {
             }
             Some(PointSettings) => self.point_ui.point_tools.settings = None,
             Some(CorridorPoints) => self.point_ui.point_tools.corridor = None,
-            Some(CreateSurface) => self.dialogs.surface_dialogs.create = None,
+            Some(CreateSurface) => {
+                // A grading group's surface, made or not: the group goes on.
+                grading_surface_closed = self.dialogs.surface_dialogs.create.take().is_some_and(|w| matches!(w.purpose, crate::ui::window::surface_dialogs::Purpose::Grading(..)));
+            }
+            // The window on top closes back to the one under it.
+            Some(Grading) => back_to_grading = self.grading_window_closed(),
             Some(GradingGroupSelect) => self.dialogs.surface_dialogs.grading = None,
             Some(CorridorSurfaces) => self.dialogs.surface_dialogs.corridor = None,
             Some(CropSurface) => self.dialogs.surface_dialogs.crop = None,
@@ -701,6 +722,12 @@ impl OpenCADStudio {
         }
         if back_to_traverse {
             self.active_modal = Some(TraverseAdjust);
+        }
+        if back_to_grading {
+            self.active_modal = Some(Grading);
+        }
+        if grading_surface_closed {
+            self.grading_resume();
         }
         // A 3D Studio import that just ran (or is stopped from its
         // material window) reports each texture map it did not find.
@@ -894,8 +921,9 @@ impl OpenCADStudio {
         // A cursor position does not change drawing-wide ribbon variables.
         // Keep FRAME/UOSNAP/ATTMODE sync for edits, input and tab changes,
         // not for every mouse packet in a dense scene.
+        let inner_msg = unwrap_doc_window(&msg);
         let pointer_motion = matches!(
-            &msg,
+            inner_msg,
             Message::Viewport(ViewportMsg::Move(_))
                 | Message::Pane(PaneMsg::Move(_, _))
                 | Message::ViewCube(ViewCubeMsg::CursorMoved(..))
@@ -903,7 +931,7 @@ impl OpenCADStudio {
         // A click in the drawing or typing a command hands the keys back
         // from the Layer manager's table and the panel lists.
         if matches!(
-            &msg,
+            inner_msg,
             Message::Viewport(ViewportMsg::LeftPressAt(_))
                 | Message::Viewport(ViewportMsg::LeftPress)
                 | Message::Pane(PaneMsg::Press(_))
@@ -1314,7 +1342,13 @@ impl OpenCADStudio {
                     Message::Shortcut(ShortcutMsg::Pressed(key)) if key == "ENTER" => Some('S'),
                     _ => None,
                 };
+                // In the quit list Enter applies the ticks as they are.
+                let enter = matches!(&msg, Message::CommandLine(CommandLineMsg::Submit))
+                    || matches!(&msg, Message::Shortcut(ShortcutMsg::Pressed(key)) if key == "ENTER");
                 let answer = match letter {
+                    Some('S') if enter && self.quit_list_shown() => {
+                        Some(Message::UnsavedDialog(UnsavedDialogMsg::Apply))
+                    }
                     Some('S') => Some(Message::UnsavedDialog(UnsavedDialogMsg::Save)),
                     Some('N') => Some(Message::UnsavedDialog(UnsavedDialogMsg::Discard)),
                     Some('C') => Some(Message::UnsavedDialog(UnsavedDialogMsg::Cancel)),

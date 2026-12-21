@@ -17,7 +17,7 @@ use std::sync::Arc;
 
 use crate::display::render_entity::{RenderEntity, RenderObject};
 use crate::entities::proxy_graphics::{
-    Decoded, LT_BYBLOCK, LT_BYLAYER, ProxyColor, ProxyPolyline, ProxyStyle, ProxyText,
+    Decoded, LT_BYBLOCK, LT_BYLAYER, ProxyColor, ProxyFill, ProxyPolyline, ProxyStyle, ProxyText,
 };
 use document::types::Vector2;
 
@@ -110,7 +110,6 @@ fn style_components(document: &document::Document, handles: &[u64], class: &str)
 /// Without a style the object's own properties apply. A component on layer
 /// 0 draws on the object's layer, as Civil 3D does.
 fn component(document: &document::Document, components: Option<&[DisplayComponent]>, index: usize) -> Option<ProxyStyle> {
-    use document::types::Color;
     let Some(components) = components else {
         return Some(ProxyStyle::default());
     };
@@ -134,18 +133,22 @@ fn component(document: &document::Document, components: Option<&[DisplayComponen
             .map_or(LT_BYLAYER, |i| i as u32),
         _ => LT_BYLAYER,
     };
-    let color = match c.color {
-        Color::ByLayer => ProxyColor::ByLayer,
-        Color::ByBlock | Color::None => ProxyColor::ByBlock,
-        Color::Index(i) => ProxyColor::Aci(i),
-        Color::Rgb { r, g, b } => ProxyColor::Rgb(r, g, b),
-    };
     Some(ProxyStyle {
-        color,
+        color: proxy_color(c.color),
         layer,
         linetype,
         lineweight: c.lineweight,
     })
+}
+
+fn proxy_color(color: document::types::Color) -> ProxyColor {
+    use document::types::Color;
+    match color {
+        Color::ByLayer => ProxyColor::ByLayer,
+        Color::ByBlock | Color::None => ProxyColor::ByBlock,
+        Color::Index(i) => ProxyColor::Aci(i),
+        Color::Rgb { r, g, b } => ProxyColor::Rgb(r, g, b),
+    }
 }
 
 /// Lines drawn with a component's style; nothing when it is hidden.
@@ -165,9 +168,141 @@ fn styled_shared(out: &mut Decoded, style: Option<ProxyStyle>, points: Arc<Vec<[
 
 /// Surface style components in plan view (`SurfaceDisplayStyleType`).
 const SURFACE_TRIANGLES: usize = 1;
-const SURFACE_BOUNDARY: usize = 2;
-const SURFACE_MAJOR_CONTOUR: usize = 3;
-const SURFACE_MINOR_CONTOUR: usize = 4;
+pub const SURFACE_BOUNDARY: usize = 2;
+pub const SURFACE_MAJOR_CONTOUR: usize = 3;
+pub const SURFACE_MINOR_CONTOUR: usize = 4;
+/// The surface style component that shows the elevation analysis.
+pub const SURFACE_ELEVATIONS: usize = 8;
+
+/// Each elevation analysis range's part of the surface as triangles, with
+/// the range's colour.
+fn elevation_bands(surface: &TinSurface, ranges: &[c3d::TinElevationRange]) -> Vec<(document::types::Color, Vec<[f64; 3]>)> {
+    ranges
+        .iter()
+        .filter_map(|range| {
+            let color = range.color()?;
+            let mut tris = Vec::new();
+            for t in surface.visible_triangles() {
+                band_part(t.map(|p| [p.x, p.y, p.z]), range.min_elevation, range.max_elevation, &mut tris);
+            }
+            Some((color, tris))
+        })
+        .collect()
+}
+
+/// An elevation analysis range with what the surface of `triangles`
+/// measures in it. On an eight-range surface of Civil 3D 2027 these equal
+/// the areas, extents, volumes and triangle counts it stored.
+fn measured_range(triangles: &[[ocs_tin::Vector3; 3]], color_word: u32, low: f64, high: f64) -> c3d::TinElevationRange {
+    use ocs_tin::analysis::clip_by_elevation;
+    let mut r = c3d::TinElevationRange {
+        color_word,
+        min_elevation: low,
+        max_elevation: high,
+        area_2d: 0.0,
+        area_3d: 0.0,
+        extents: [f64::MAX, f64::MAX, f64::MIN, f64::MIN],
+        triangles: 0,
+        volume: 0.0,
+    };
+    // The polygon's triangles, each with its area in plan.
+    let fan = |poly: &[ocs_tin::Vector3]| -> Vec<([ocs_tin::Vector3; 3], f64)> {
+        (2..poly.len())
+            .map(|k| {
+                let (a, b, c) = (poly[0], poly[k - 1], poly[k]);
+                ([a, b, c], ((b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x)).abs() / 2.0)
+            })
+            .collect()
+    };
+    for t in triangles {
+        let (bottom, top) = t.iter().fold((f64::MAX, f64::MIN), |(l, h), p| (l.min(p.z), h.max(p.z)));
+        // What lies above the range counts in the volume by its full height.
+        if top > high {
+            r.volume += fan(&clip_by_elevation(t, high, f64::INFINITY)).iter().map(|(_, area)| area * (high - low)).sum::<f64>();
+        }
+        let level_inside = bottom == top && bottom >= low && bottom <= high;
+        if !level_inside && (top <= low || bottom >= high) {
+            continue;
+        }
+        let part = clip_by_elevation(t, low, high);
+        for p in part.iter().filter(|_| part.len() >= 3) {
+            let e = r.extents;
+            r.extents = [e[0].min(p.x), e[1].min(p.y), e[2].max(p.x), e[3].max(p.y)];
+        }
+        for ([a, b, c], area) in fan(&part) {
+            let (u, v) = (b - a, c - a);
+            let (nx, ny, nz) = (u.y * v.z - u.z * v.y, u.z * v.x - u.x * v.z, u.x * v.y - u.y * v.x);
+            r.area_2d += area;
+            r.area_3d += (nx * nx + ny * ny + nz * nz).sqrt() / 2.0;
+            r.triangles += 1;
+            r.volume += area * ((a.z + b.z + c.z) / 3.0 - low);
+        }
+    }
+    r
+}
+
+/// Gives TIN surface `handle` the elevation analysis `ranges` (color,
+/// minimum and maximum elevation), measured on its drawn triangles, in
+/// place of the one it has; an empty list removes it.
+pub fn set_elevation_ranges(doc: &mut document::Document, handle: Handle, ranges: &[(document::types::Color, f64, f64)]) -> Result<(), document::error::DxfError> {
+    let refused = |m: &str| document::error::DxfError::Parse(m.into());
+    let measured = if ranges.is_empty() {
+        Vec::new()
+    } else {
+        let triangles = engine_tin(doc, handle).ok_or_else(|| refused("not a surface with triangles"))?.drawn_triangles();
+        ranges
+            .iter()
+            .map(|&(color, low, high)| Some(measured_range(&triangles, c3d::TinElevationRange::word_of(color)?, low, high)))
+            .collect::<Option<Vec<_>>>()
+            .ok_or_else(|| refused("an elevation range's color is an index or a true color"))?
+    };
+    c3d::set_surface_elevation_ranges(doc, handle, &measured)
+}
+
+/// The elevation analysis of surface `handle` as [`set_elevation_ranges`]
+/// takes it; empty when it has none.
+pub fn elevation_ranges(doc: &document::Document, handle: Handle) -> Vec<(document::types::Color, f64, f64)> {
+    let Some(document::EntityType::Extended(x)) = doc.get_entity(handle) else { return Vec::new() };
+    let ExtendedEntityData::Arch(data) = &x.data else { return Vec::new() };
+    let ranges = data.tin_elevation_ranges().unwrap_or_default();
+    ranges.iter().filter_map(|r| Some((r.color()?, r.min_elevation, r.max_elevation))).collect()
+}
+
+/// Measures the elevation analysis of surface `handle` again after its
+/// triangles changed: the codec keeps the ranges with their old values. One
+/// that cannot be written again stays as it is; the surface's own change
+/// stands either way.
+pub fn refresh_elevation_ranges(doc: &mut document::Document, handle: Handle) {
+    let ranges = elevation_ranges(doc, handle);
+    if !ranges.is_empty() {
+        let _ = set_elevation_ranges(doc, handle, &ranges);
+    }
+}
+
+/// The part of triangle `t` between elevations `lo` and `hi`, appended to
+/// `out` as triangles.
+fn band_part(t: [[f64; 3]; 3], lo: f64, hi: f64, out: &mut Vec<[f64; 3]>) {
+    // Keeps the side of the plane where `inside(z)` is not negative.
+    let clip = |poly: Vec<[f64; 3]>, inside: &dyn Fn(f64) -> f64| {
+        let mut kept = Vec::with_capacity(poly.len() + 2);
+        for (i, &a) in poly.iter().enumerate() {
+            let b = poly[(i + 1) % poly.len()];
+            let (da, db) = (inside(a[2]), inside(b[2]));
+            if da >= 0.0 {
+                kept.push(a);
+            }
+            if (da >= 0.0) != (db >= 0.0) {
+                let s = da / (da - db);
+                kept.push([a[0] + s * (b[0] - a[0]), a[1] + s * (b[1] - a[1]), a[2] + s * (b[2] - a[2])]);
+            }
+        }
+        kept
+    };
+    let poly = clip(clip(t.to_vec(), &|z| z - lo), &|z| hi - z);
+    for i in 1..poly.len().saturating_sub(1) {
+        out.extend([poly[0], poly[i], poly[i + 1]]);
+    }
+}
 
 /// `(minor, major)` contour intervals of the surface style among `handles`.
 fn contour_intervals(document: &document::Document, handles: &[u64]) -> Option<(f64, f64)> {
@@ -178,8 +313,54 @@ fn contour_intervals(document: &document::Document, handles: &[u64]) -> Option<(
         .and_then(|style| style.surface_contour_intervals())
 }
 
-fn is_major_contour(z: f64, major: f64) -> bool {
+/// Whether the contour at `z` falls on the `major` interval.
+pub fn is_major_contour(z: f64, major: f64) -> bool {
     ((z / major).round() * major - z).abs() < 1e-6 * major.max(1.0)
+}
+
+/// The `(minor, major)` contour intervals of surface `handle`'s style.
+pub fn surface_intervals(document: &document::Document, handle: Handle) -> Option<(f64, f64)> {
+    let Some(EntityType::Extended(x)) = document.get_entity(handle) else { return None };
+    let ExtendedEntityData::Arch(data) = &x.data else { return None };
+    contour_intervals(document, &data.decode().handles)
+}
+
+/// What an object extracted from surface `handle` as its plan component
+/// `index` carries, as Civil 3D's extracted objects keep it: the surface's
+/// layer, colour, linetype and lineweight, with the style component's own
+/// where it names one (a component on layer 0 keeps the surface's layer).
+pub fn surface_component_common(document: &document::Document, handle: Handle, index: usize) -> Option<document::entities::EntityCommon> {
+    use document::types::{Color, LineWeight};
+    let entity = document.get_entity(handle)?;
+    let mut common = entity.common().clone();
+    common.handle = Handle::NULL;
+    common.owner_handle = Handle::NULL;
+    common.xdictionary_handle = None;
+    common.reactors.clear();
+    common.graphic_data = None;
+    common.extended_data = Default::default();
+    let EntityType::Extended(x) = entity else { return Some(common) };
+    let ExtendedEntityData::Arch(data) = &x.data else { return Some(common) };
+    let Some(c) = style_components(document, &data.decode().handles, "AECC_SURFACE_STYLE").and_then(|cs| cs.get(index).cloned()) else {
+        return Some(common);
+    };
+    if let Some(layer) = document.layers.iter().find(|l| l.handle.value() == c.layer && l.name != "0") {
+        common.layer = layer.name.clone();
+        common.layer_handle = None;
+    }
+    if !matches!(c.color, Color::ByBlock | Color::None) {
+        common.color = c.color;
+    }
+    if let Some(lt) = document.line_types.iter().find(|lt| lt.handle.value() == c.linetype && !lt.name.eq_ignore_ascii_case("ByBlock")) {
+        common.linetype = lt.name.clone();
+        common.linetype_handle = None;
+    }
+    match c.lineweight {
+        w if w >= 0 => common.line_weight = LineWeight::Value(w),
+        -1 => common.line_weight = LineWeight::ByLayer,
+        _ => {}
+    }
+    Some(common)
 }
 
 /// The contour runs a TIN surface draws: those of its style's major and
@@ -553,6 +734,23 @@ fn tin_surface(data: &ArchEntityData, document: &document::Document, out: &mut D
         let tag = |kind: u64, interval: f64| kind ^ interval.to_bits().rotate_left(8);
         draw(out, SURFACE_MAJOR_CONTOUR, tag(3, major) ^ minor.to_bits(), &|s| Arc::new(contours(s, true)));
         draw(out, SURFACE_MINOR_CONTOUR, tag(4, minor) ^ major.to_bits(), &|s| Arc::new(contours(s, false)));
+    }
+    // Elevations: each analysis range filled in its colour. A surface whose
+    // analysis never ran keeps no ranges and draws none, as in Civil 3D.
+    if let Some(style) = component(document, components, SURFACE_ELEVATIONS) {
+        let bands: Arc<Vec<(document::types::Color, Vec<[f64; 3]>)>> = cached(data, 5, |d| {
+            let ranges = d.tin_elevation_ranges()?;
+            Some(Arc::new(elevation_bands(&surface_tin(d)?, &ranges)))
+        });
+        for (color, tris) in bands.iter().filter(|(_, tris)| !tris.is_empty()) {
+            out.fills.push(ProxyFill {
+                tris: tris.clone(),
+                style: ProxyStyle {
+                    color: proxy_color(*color),
+                    ..style
+                },
+            });
+        }
     }
 }
 
@@ -1629,6 +1827,29 @@ pub const PARCEL_SHOW_TOOLTIPS: &str = "ext_civil_parcel_show_tooltips";
 /// of the site has is refused).
 pub const PARCEL_NUMBER_FIELD: &str = "ext_civil_parcel_number";
 
+/// The Style row of a TIN, grid or volume surface (editable: the drawing's
+/// surface styles).
+pub const SURFACE_STYLE: &str = "ext_civil_surface_style";
+
+/// The drawing's surface styles by name, sorted: the `AECC_SURFACE_STYLE`
+/// objects listed in the styles' collection (whose class is the same, but
+/// whose owner is the style tree).
+pub fn surface_style_choices(document: &document::Document) -> Vec<(String, Handle)> {
+    let is_style = |o: &ArchObject| o.dxf_name == "AECC_SURFACE_STYLE";
+    let mut list: Vec<(String, Handle)> = document
+        .objects
+        .iter()
+        .filter_map(|(h, o)| match o {
+            ObjectType::Arch(a) if is_style(a) && object_arch(document, a.owner.value()).is_some_and(is_style) => {
+                Some((a.decode().strings.into_iter().next().filter(|s| !s.is_empty()).unwrap_or_else(|| "Standard".into()), *h))
+            }
+            _ => None,
+        })
+        .collect();
+    list.sort_by_key(|s| s.0.to_lowercase());
+    list
+}
+
 /// Whether `entity` is a parcel (a site's face, not the site itself).
 pub fn is_parcel(entity: &EntityType) -> bool {
     matches!(entity, EntityType::Extended(e) if matches!(&e.data, ExtendedEntityData::Arch(a) if a.dxf_name == "AECC_PARCEL" && a.parcel_site().is_some()))
@@ -1738,6 +1959,59 @@ fn parcel_measures(data: &ArchEntityData, document: &document::Document) -> Opti
     Some((area, perimeter))
 }
 
+/// The Properties fields of the style a surface has: the parts it shows in
+/// plan and its contour intervals.
+pub const SURFACE_STYLE_TRIANGLES: &str = "ext_civil_surface_style_triangles";
+pub const SURFACE_STYLE_BORDER: &str = "ext_civil_surface_style_border";
+pub const SURFACE_STYLE_CONTOURS: &str = "ext_civil_surface_style_contours";
+pub const SURFACE_MINOR_INTERVAL: &str = "ext_civil_surface_minor_interval";
+pub const SURFACE_MAJOR_INTERVAL: &str = "ext_civil_surface_major_interval";
+
+/// The plan components of a surface style a Properties field shows or hides.
+pub fn surface_style_parts(field: &str) -> &'static [usize] {
+    match field {
+        SURFACE_STYLE_TRIANGLES => &[SURFACE_TRIANGLES],
+        SURFACE_STYLE_BORDER => &[SURFACE_BOUNDARY],
+        SURFACE_STYLE_CONTOURS => &[SURFACE_MAJOR_CONTOUR, SURFACE_MINOR_CONTOUR],
+        _ => &[],
+    }
+}
+
+/// `(minor, major)` contour intervals of the surface style `style`.
+pub fn surface_style_intervals(doc: &document::Document, style: Handle) -> Option<(f64, f64)> {
+    object_arch(doc, style.value())?.surface_contour_intervals()
+}
+
+/// Whether the surface style `style` shows component `part` in plan.
+pub fn surface_style_shows(doc: &document::Document, style: Handle, part: usize) -> bool {
+    let parts = object_arch(doc, style.value()).map(|o| o.display_components(|h| doc.layers.iter().any(|l| l.handle.value() == h)));
+    parts.is_some_and(|p| p.get(part).is_some_and(|c| c.visible))
+}
+
+/// The entry of the Style row that gives a surface a copy of its style.
+pub fn new_surface_style_entry() -> String {
+    crate::t!("<Copy of this style for this surface>").into_owned()
+}
+
+/// The rows of a surface's style under its Style row: the style's parts in
+/// plan and contour intervals (every surface with the style follows a change).
+fn surface_style_rows(document: &document::Document, surface: u64) -> Vec<crate::entities::object::Property> {
+    use crate::entities::object::{PropValue, Property};
+    let Some(style) = document::classes::civil::surface_style(document, Handle::new(surface)) else { return Vec::new() };
+    let row = |label: &str, field: &'static str, value: PropValue| Property { label: crate::t!(label).into_owned(), field, value };
+    let mut rows = Vec::new();
+    let parts = object_arch(document, style.value()).map(|o| o.display_components(|h| document.layers.iter().any(|l| l.handle.value() == h))).unwrap_or_default();
+    for (label, field) in [("Triangles", SURFACE_STYLE_TRIANGLES), ("Border", SURFACE_STYLE_BORDER), ("Contours", SURFACE_STYLE_CONTOURS)] {
+        let shown = surface_style_parts(field).iter().any(|i| parts.get(*i).is_some_and(|c| c.visible));
+        rows.push(row(label, field, PropValue::Choice { selected: crate::t!(if shown { "Yes" } else { "No" }).into_owned(), options: vec![crate::t!("Yes").into_owned(), crate::t!("No").into_owned()] }));
+    }
+    if let Some((minor, major)) = surface_style_intervals(document, style) {
+        rows.push(crate::entities::common::edit_prop(crate::t!("Minor contour interval").as_ref(), SURFACE_MINOR_INTERVAL, minor));
+        rows.push(crate::entities::common::edit_prop(crate::t!("Major contour interval").as_ref(), SURFACE_MAJOR_INTERVAL, major));
+    }
+    rows
+}
+
 /// Number, name, description and position of a selected COGO point.
 pub fn properties(entity: &EntityType, document: &document::Document) -> Vec<crate::entities::object::PropSection> {
     use crate::entities::common::ro_prop;
@@ -1780,7 +2054,7 @@ pub fn properties(entity: &EntityType, document: &document::Document) -> Vec<cra
 
 /// Read-only rows of the civil records the codec names: sample lines, view frames, match
 /// lines, survey figures and networks, superelevation views.
-fn other_properties(data: &ArchEntityData, _handle: u64, document: &document::Document) -> Vec<crate::entities::object::PropSection> {
+fn other_properties(data: &ArchEntityData, handle: u64, document: &document::Document) -> Vec<crate::entities::object::PropSection> {
     use crate::entities::common::ro_prop;
     // The name of the civil record `h` (its third text, an alignment's fourth).
     let name_of = |h: u64| match document.get_entity(Handle::new(h)) {
@@ -1823,6 +2097,19 @@ fn other_properties(data: &ArchEntityData, _handle: u64, document: &document::Do
             let name = data.surface_name().unwrap_or_default();
             let description = strings.iter().position(|s| *s == name).and_then(|k| strings.get(k + 1)).cloned().unwrap_or_default();
             let mut rows = vec![row("Name", "ext_civil_name", name), row("Description", "ext_civil_description", description)];
+            if let Some(current) = c3d::surface_style(document, Handle::new(handle)) {
+                let list = surface_style_choices(document);
+                let copy = (new_surface_style_entry(), current);
+                rows.push(crate::entities::object::Property {
+                    label: crate::t!("Style").into_owned(),
+                    field: SURFACE_STYLE,
+                    value: crate::entities::object::PropValue::Choice {
+                        selected: list.iter().find(|s| s.1 == current).map(|s| s.0.clone()).unwrap_or_default(),
+                        options: list.into_iter().chain([copy]).map(|s| s.0).collect(),
+                    },
+                });
+            }
+            rows.extend(surface_style_rows(document, handle));
             if let Some(g) = grid_surface(data) {
                 rows.push(row("Grid X-spacing", "ext_civil_grid_x", format!("{:.3}", g.spacing.x)));
                 rows.push(row("Grid Y-spacing", "ext_civil_grid_y", format!("{:.3}", g.spacing.y)));

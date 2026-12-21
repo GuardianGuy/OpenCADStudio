@@ -60,6 +60,7 @@ mod count;
 #[cfg(test)]
 mod cutbase_tests;
 mod dash;
+mod dash_group;
 mod dgn_import;
 mod geometry_cleanup;
 mod quick_profile;
@@ -116,9 +117,11 @@ pub(crate) use log_file::{
     set_log_file_folder, set_log_file_mode,
 };
 mod anno_scale_prompt;
+mod shrink_wrap;
 mod surface_list;
 pub(in crate::app) mod composite_surface;
 mod conform_surface;
+mod surface_offset;
 mod conform_drainage;
 mod conform_string;
 mod mc_export;
@@ -136,9 +139,12 @@ mod process_linework;
 pub(super) mod point_tools;
 mod point_table;
 mod parcel_table;
+mod surface_style;
+mod surface_elevations;
 pub(crate) mod surfaces;
 pub(crate) mod parcels;
 pub(crate) mod feature_lines;
+pub(crate) mod grading;
 mod dem_files;
 mod hyperlink;
 mod inquiry;
@@ -583,6 +589,8 @@ impl OpenCADStudio {
     }
 
     fn dispatch_command_inner(&mut self, cmd: &str, allow_suggest: bool) -> Task<Message> {
+        #[cfg(not(target_arch = "wasm32"))]
+        self.finish_deferred_meshes_before(cmd);
         self.try_dispatch_command(cmd, allow_suggest)
             .unwrap_or_else(|| {
                 self.command_line
@@ -855,6 +863,7 @@ impl OpenCADStudio {
                     | "REFEDIT_BEGIN"
                     | "BSAVE"
                     | "BSAVEAS"
+                    | "BSAVEFILE"
                     | "SAVE"
                     | "QSAVE"
                     | "SAVEAS"
@@ -1331,6 +1340,8 @@ inventory::submit!(crate::command::CommandRegistration {
         // Dispatched commands that the alias file names (#2452).
         "CTABLESTYLE",
         "HPNAME",
+        "HPSCALE",
+        "HPANG",
         "MODEMACRO",
         "SELHANDLES",
         "SELH",
@@ -1750,6 +1761,8 @@ inventory::submit!(crate::command::CommandRegistration {
         "CROSSINGAREACOLOR",
         "SELECTIONPREVIEW",
         "SELECTIONPREVIEWLIMIT",
+        "PREVIEWFILTER",
+        "BINDTYPE",
         "GRIPSIZE",
         "GRIPCOLOR",
         "GRIPHOT",

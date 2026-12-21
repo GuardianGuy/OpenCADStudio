@@ -1431,7 +1431,17 @@ impl LispInteractiveBridge {
 
     pub fn query_entity<R>(&self, handle: u64, f: impl FnOnce(&EntityType) -> R) -> Option<R> {
         if let Ok(list) = self.coordinator.pending_entities.lock() {
-            if let Some(ent) = list.iter().find(|e| e.common().handle.value() == handle) {
+            if let Ok(mut idx_map) = self.coordinator.pending_index.lock() {
+                if let Some(idx) = InteractiveCoordinator::lookup_pending_slot(
+                    &list,
+                    &mut idx_map,
+                    Handle::new(handle),
+                ) {
+                    if let Some(ent) = list.get(idx) {
+                        return Some(f(ent));
+                    }
+                }
+            } else if let Some(ent) = list.iter().find(|e| e.common().handle.value() == handle) {
                 return Some(f(ent));
             }
         }
@@ -1707,6 +1717,11 @@ impl LispInteractiveBridge {
         drop(rx);
         self.restore_focus_to_ide_after_input(debug_active);
         res
+    }
+
+    /// A dialog event's handler runs now: the host waits for its answer.
+    pub fn in_dialog_event(&self) -> bool {
+        self.dialog_reply().is_some()
     }
 
     fn dialog_reply(&self) -> std::sync::MutexGuard<'_, Option<Sender<ocs_plugin_api::dialog::DialogActionResponse>>> {

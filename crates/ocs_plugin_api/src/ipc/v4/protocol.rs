@@ -384,6 +384,40 @@ mod tests {
                 pvis: vec![[0.0, 10.0], [100.0, 12.0], [200.0, 10.0]],
                 curves: vec![crate::host::CivilProfileCurve::Parabola { length: 60.0 }],
             },
+            TableOperation::GroupRename {
+                name: "*A1".into(),
+                new_name: "Row-1".into(),
+            },
+            TableOperation::CivilSurfaceStyleSet {
+                surface: document::Handle::new(0x32),
+                style: document::Handle::new(0x33),
+            },
+            TableOperation::CivilSurfaceContourIntervalsSet {
+                style: document::Handle::new(0x33),
+                minor: 0.5,
+                major: 2.5,
+            },
+            TableOperation::CivilSurfaceStyleComponentsSet {
+                style: document::Handle::new(0x33),
+                shown: vec![(1, false), (8, true)],
+            },
+            TableOperation::CivilStyleDuplicate {
+                style: document::Handle::new(0x33),
+                name: "Contours 1m".into(),
+            },
+            TableOperation::CivilAlignmentCreateWithEquations {
+                name: "MC02".into(),
+                layer: "C-ROAD".into(),
+                start_station: 100.0,
+                vertices: vec![[0.0, 0.0], [0.0, 100.0]],
+                first_arc: None,
+                curves: Vec::new(),
+                equations: vec![crate::host::CivilStationEquation {
+                    along: 50.0,
+                    ahead: 130.0,
+                    increasing: true,
+                }],
+            },
         ] {
             let bytes = bincode::serialize(&PluginRequest::TableOperation {
                 operation: operation.clone(),

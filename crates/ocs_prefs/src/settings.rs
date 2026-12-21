@@ -465,6 +465,9 @@ pub struct UserSettings {
     /// LAYLOCKFADECTL: how much objects on locked layers fade (-90..=90;
     /// negative is off).
     pub layer_lock_fade: i32,
+    /// BINDTYPE: how XREF Bind names the reference's symbols (0 Bind:
+    /// `ref$0$name`, 1 Insert: `name`, the host's own taking precedence).
+    pub bind_type: u8,
     /// FILEDIA: file dialogs of commands that have a command-line form.
     pub file_dia: bool,
     /// OLEHIDE: which OLE objects show (0 all, 1 paper space, 2 model space, 3 none).
@@ -586,6 +589,8 @@ pub struct UserSettings {
     pub dgn_import: crate::modules::insert::dgn_import::DgnImportSettings,
     /// Nested-copy symbol handling: false inserts, true binds.
     pub ncopy_bind: bool,
+    /// LAYOFF closes each picked object's layer immediately when enabled.
+    pub layoff_instant: bool,
     /// How the node graph shows links (wires, labels, or labels with the
     /// selected node's wires); unknown names fall back to wires.
     #[serde(default, deserialize_with = "deserialize_link_display")]
@@ -1128,7 +1133,8 @@ impl Default for UserSettings {
             crop_surface_target: 0,
             traverse: Default::default(),
             hyperlink_options: true,
-            xref_fade: 50,
+            xref_fade: 70,
+            bind_type: 0,
             layer_lock_fade: 50,
             file_dia: true,
             ole_hide: 0,
@@ -1191,6 +1197,7 @@ impl Default for UserSettings {
             pdf_shx_text: Default::default(),
             dgn_import: Default::default(),
             ncopy_bind: false,
+            layoff_instant: false,
             cursor_type: CursorType::Crosshair,
             crosshair_color: None,
             snap_marker_color: None,

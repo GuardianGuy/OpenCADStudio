@@ -952,8 +952,17 @@ fn proxy_preview_wires(
             .or_default()
             .extend_from_slice(&fill.tris);
     }
-    // The fills under the lines.
-    let mut wires: Vec<WireModel> = fills.into_iter().map(|(style, tris)| wire(&style, &[], tris)).collect();
+    // The fills under the lines, as transparent as the object is.
+    let mut wires: Vec<WireModel> = fills
+        .into_iter()
+        .map(|(style, tris)| {
+            let mut w = wire(&style, &[], tris);
+            if matches!(style.color, ProxyColor::Aci(_) | ProxyColor::Rgb(..)) {
+                w.color[3] = own.color[3];
+            }
+            w
+        })
+        .collect();
     wires.extend(lines
         .into_iter()
         .filter_map(|(style, runs)| match runs.as_slice() {
@@ -1046,7 +1055,7 @@ pub fn tessellate_entity(
     block_cache: Option<&cache::block_cache::BlockCache>,
     view_aabb: Option<[f32; 4]>,
     world_per_pixel: Option<f32>,
-    viewport_lt: Option<f32>,
+    viewport_lt: Option<&crate::scene::viewport_walk::ViewportLt>,
     reference_only: &HashSet<Handle>,
     display_options: crate::scene::cache::block_cache::DisplayOptions,
 ) -> Vec<WireModel> {
@@ -1065,6 +1074,21 @@ pub fn tessellate_entity(
         reference_only,
         display_options,
     );
+
+    // On a locked layer the base colour is already faded (`fade_if_locked`);
+    // a glyph run in a colour of its own (an inline `\C`) fades too. A block
+    // reference's members are faded where they are expanded (`block_cache`).
+    if view::render::layer_locked(document, e) && !matches!(e, EntityType::Insert(_)) {
+        for wire in &mut wires {
+            let base = [wire.color[0], wire.color[1], wire.color[2]];
+            for vertex in &mut wire.text_verts {
+                if [vertex.color[0], vertex.color[1], vertex.color[2]] != base {
+                    vertex.color =
+                        crate::scene::cache::block_cache::layer_lock_fade(vertex.color, bg_color, display_options);
+                }
+            }
+        }
+    }
 
     let layer_plottable = document
         .layers
@@ -1112,10 +1136,10 @@ fn tessellate_entity_inner(
     // World units per screen pixel for LOD culling. `None` = no LOD.
     world_per_pixel: Option<f32>,
     // `Some` only when tessellating content shown inside a paper-space viewport:
-    // the factor on a complex linetype's pattern there. PSLTSCALE reaches plain
-    // dashes through the viewport's GPU uniform, but a complex linetype's dashes
-    // and glyphs are baked, so they take it here.
-    viewport_lt: Option<f32>,
+    // the factor on a complex linetype's pattern there, and whether it is
+    // walked. PSLTSCALE reaches plain dashes through the viewport's GPU uniform,
+    // but a complex linetype's dashes and glyphs are baked, so they take it here.
+    viewport_lt: Option<&crate::scene::viewport_walk::ViewportLt>,
     // The scene's reference-only designation set (API v9): drives the
     // `WireModel::reference_only` stamp for dimensions' synthesis paths that
     // bypass the wrapper's post-stamp.
@@ -1461,7 +1485,7 @@ fn tessellate_entity_inner(
                     complex_lt_anno: Some(complex_linetype_anno(
                         document,
                         linetype_anno,
-                        viewport_lt,
+                        viewport_lt.map(|lt| lt.factor),
                     )),
                     ..BlockObjectOptions::default()
                 },
@@ -1531,7 +1555,7 @@ fn tessellate_entity_inner(
             view_aabb,
             world_per_pixel,
             bg_color,
-            complex_linetype_anno(document, linetype_anno, viewport_lt),
+            complex_linetype_anno(document, linetype_anno, viewport_lt.map(|lt| lt.factor)),
             display_options,
         );
         for w in &mut wires {
@@ -1581,7 +1605,7 @@ fn tessellate_entity_inner(
                     complex_lt_anno: Some(complex_linetype_anno(
                         document,
                         linetype_anno,
-                        viewport_lt,
+                        viewport_lt.map(|lt| lt.factor),
                     )),
                     ..BlockObjectOptions::default()
                 },
@@ -1589,6 +1613,7 @@ fn tessellate_entity_inner(
             )
             .wires;
             if !wires.is_empty() {
+                super::table_picture_snaps::snap_to_borders(&mut wires, table);
                 let aabb = entity_aabb_in(document, e);
                 for wire in &mut wires {
                     if !wire.points.is_empty() || !wire.fill_tris.is_empty() {
@@ -1635,7 +1660,7 @@ fn tessellate_entity_inner(
                         complex_lt_anno: Some(complex_linetype_anno(
                             document,
                             linetype_anno,
-                            viewport_lt,
+                            viewport_lt.map(|lt| lt.factor),
                         )),
                         ..BlockObjectOptions::default()
                     },
@@ -1690,7 +1715,11 @@ fn tessellate_entity_inner(
             pslt_factor,
             BlockObjectOptions {
                 apply_xclip: true,
-                complex_lt_anno: Some(complex_linetype_anno(document, linetype_anno, viewport_lt)),
+                complex_lt_anno: Some(complex_linetype_anno(
+                    document,
+                    linetype_anno,
+                    viewport_lt.map(|lt| lt.factor),
+                )),
                 ..BlockObjectOptions::default()
             },
             display_options,
@@ -1842,7 +1871,7 @@ fn tessellate_entity_inner(
         if bases.iter().any(|wire| wire.element_linetype.is_some()) && !sel {
             let scale = (lt_scale
                 * pslt_factor
-                * complex_linetype_anno(document, linetype_anno, viewport_lt))
+                * complex_linetype_anno(document, linetype_anno, viewport_lt.map(|lt| lt.factor)))
             .max(1e-4);
             let mut walked = Vec::with_capacity(bases.len());
             for wire in bases {
@@ -1872,7 +1901,8 @@ fn tessellate_entity_inner(
         .then(|| crate::catalog::linetypes::resolve_complex_lt(document, lt_name))
         .flatten();
     if let Some(clt) = own_complex {
-        let complex_lt_anno = complex_linetype_anno(document, linetype_anno, viewport_lt);
+        let complex_lt_anno =
+            complex_linetype_anno(document, linetype_anno, viewport_lt.map(|lt| lt.factor));
         if let Some(base) = bases.first() {
             // `base.points` is the double-single HIGH half; at UTM coordinates
             // (−1.2M) that alone quantises to ~0.1, which jitters the complex
@@ -1897,18 +1927,38 @@ fn tessellate_entity_inner(
                     .collect();
                 (path, base.dash_closure, None)
             });
+            let scale = (lt_scale * pslt_factor * complex_lt_anno).max(1e-4);
+            // A pattern under the view's pixel is not walked: the base wires
+            // draw the path, which looks the same there.
+            let period: f64 = clt
+                .segments
+                .iter()
+                .map(|s| {
+                    use crate::catalog::linetypes::LtSegment;
+                    match s {
+                        LtSegment::Dash(l) | LtSegment::Space(l) => f64::from((l * scale).abs()),
+                        _ => 0.0,
+                    }
+                })
+                .sum();
+            let seen = viewport_lt.is_none_or(|lt| period >= lt.min_period);
             // Nothing to walk (pattern blow-up guard): draw the base wires.
-            if let Some(mut wires) = walk_complex_linetype(
-                &base.name,
-                &path,
-                &clt,
-                (lt_scale * pslt_factor * complex_lt_anno).max(1e-4),
-                closure,
-                entity_color,
-                sel,
-                base.line_weight_px,
-                band.as_deref(),
-            ) {
+            let walked = seen
+                .then(|| {
+                    walk_complex_linetype(
+                        &base.name,
+                        &path,
+                        &clt,
+                        scale,
+                        closure,
+                        entity_color,
+                        sel,
+                        base.line_weight_px,
+                        band.as_deref(),
+                    )
+                })
+                .flatten();
+            if let Some(mut wires) = walked {
                 for wire in &mut wires {
                     // Each hairline batch has its own extent. The box index
                     // groups these under the entity for whole-object selection.
@@ -2417,6 +2467,16 @@ mod civil_proxy_tests {
         } else {
             vec![ProxyGraphicRecord::Unknown { record_type: 16, data: 0u32.to_le_bytes().to_vec() }, polyline]
         };
+        arch_object(dxf_name, records, document)
+    }
+
+    /// An application object of class `dxf_name` whose saved display is
+    /// `records`.
+    fn arch_object(
+        dxf_name: &str,
+        records: Vec<ProxyGraphicRecord>,
+        document: &mut document::Document,
+    ) -> EntityType {
         let mut common = EntityCommon::default();
         common.handle = document.allocate_handle();
         common.layer = "0".into();
@@ -2455,6 +2515,53 @@ mod civil_proxy_tests {
             &HashSet::default(),
             Default::default(),
         )
+    }
+
+    /// A saved display of traits alone (layer, colour, linetype) and no
+    /// geometry, as Civil 3D keeps for an object that shows nothing.
+    fn traits_only() -> Vec<ProxyGraphicRecord> {
+        [(16u32, 0u32), (14, 7), (18, 0)]
+            .into_iter()
+            .map(|(record_type, value)| ProxyGraphicRecord::Unknown {
+                record_type,
+                data: value.to_le_bytes().to_vec(),
+            })
+            .collect()
+    }
+
+    /// An object whose saved display draws nothing draws nothing: no
+    /// stand-in line at the origin.
+    #[test]
+    fn an_object_whose_saved_display_draws_nothing_draws_nothing() {
+        let mut document = document::Document::new();
+        for class in ["AECC_TIN_SURFACE", "AECC_SURFACE_CONTOUR_LABEL_GROUP", "AEC_WALL"] {
+            let object = arch_object(class, traits_only(), &mut document);
+            let drawn: Vec<_> = wires(&document, &object)
+                .into_iter()
+                .filter(|wire| !wire.points.is_empty())
+                .map(|wire| wire.points.to_vec())
+                .collect();
+            assert!(drawn.is_empty(), "{class} drew {drawn:?}");
+        }
+    }
+
+    /// ZOOM Extents frames the drawing, not the origin such an object marked.
+    #[test]
+    fn zoom_extents_leaves_out_an_object_that_draws_nothing() {
+        let mut scene = crate::scene::Scene::new();
+        let line = document::entities::Line::from_points(
+            document::types::Vector3::new(350_000.0, 6_297_000.0, 0.0),
+            document::types::Vector3::new(350_100.0, 6_297_050.0, 0.0),
+        );
+        scene.add_entity(EntityType::Line(line));
+        let object = arch_object("AECC_TIN_SURFACE", traits_only(), &mut scene.session.document);
+        scene.add_entity(object);
+
+        let (min, _) = scene.model_space_extents().expect("the model has extents");
+        assert!(
+            min.x > 349_000.0 && min.y > 6_296_000.0,
+            "the extents reach {min:?}, the line starts at (350000, 6297000)"
+        );
     }
 
     /// A Civil 3D object draws the display cache Civil 3D saved, decoded

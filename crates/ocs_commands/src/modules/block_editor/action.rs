@@ -119,7 +119,7 @@ impl ActionCommand {
     }
     fn target_source(&self) -> Option<(Kind, i32)> {
         let kind = self.kind?;
-        if !matches!(kind, Kind::Move | Kind::Flip) {
+        if !matches!(kind, Kind::Move | Kind::Flip | Kind::Stretch) {
             return None;
         }
         let source = self
@@ -1135,6 +1135,22 @@ impl crate::command::CursorConstraint for TestParameterCommand {
             normal,
             actions::v(input.to_world.apply(actions::native(input.frame.base))),
         ))
+    }
+    /// ORTHO and polar act from the grip, or from the center of a rotation.
+    fn drafting_base(&self) -> Option<DVec3> {
+        let input = self.grip_input.as_ref()?;
+        if let Some(center) = self.rotation_center() {
+            return Some(center);
+        }
+        let (base, end) = (input.frame.base, input.frame.end);
+        let key = match input.role {
+            _ if input.point => end,
+            0 => base,
+            2 => DVec3::new(end.x, base.y, base.z),
+            3 => DVec3::new(base.x, end.y, base.z),
+            _ => end,
+        };
+        Some(actions::v(input.to_world.apply(actions::native(key + input.offset))))
     }
 }
 

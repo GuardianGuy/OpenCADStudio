@@ -49,15 +49,26 @@ pub(super) fn chain_path_edges_with_directions(
         for (i, (_, p)) in polys.iter().enumerate() {
             let s = p[0];
             let e = *p.last().unwrap();
-            for c in [
+            let candidates = [
                 (d2(tail, s), i, false, false),
                 (d2(tail, e), i, true, false),
                 (d2(head, e), i, false, true),
                 (d2(head, s), i, true, true),
-            ] {
+            ];
+            // Most edges cannot improve the current match. Reject them
+            // together before updating the index and orientation.
+            if !candidates.iter().any(|c| c.0 < best.0) {
+                continue;
+            }
+            for c in candidates {
                 if c.0 < best.0 {
                     best = c;
                 }
+            }
+            // No later edge can beat the first exact join. Strict comparison
+            // above preserves the original choice when several ends coincide.
+            if best.0 == 0.0 {
+                break;
             }
         }
         let (_, idx, rev, at_front) = best;
@@ -84,6 +95,30 @@ pub(super) fn chain_path_edges_with_directions(
         }
     }
     (chain.into(), directions)
+}
+
+#[cfg(test)]
+mod path_edge_tests {
+    use super::chain_path_edges_with_directions;
+
+    #[test]
+    fn hatch_edge_joins_keep_tie_order_reversals_and_gaps() {
+        let (a, b, c, d) = ([0., 0.], [1., 0.], [2., 0.], [2., 1.]);
+        let (ring, directions) = chain_path_edges_with_directions(vec![
+            vec![a, b],
+            vec![],
+            vec![b, c],
+            vec![c, d],
+            vec![a, d],
+        ]);
+        assert_eq!(ring, [c, d, a, b, c]);
+        assert_eq!(directions, [1., 0., 1., 1., -1.]);
+
+        let (open, directions) =
+            chain_path_edges_with_directions(vec![vec![a, b], vec![[4., 0.], c]]);
+        assert_eq!(open, [a, b, c, [4., 0.]]);
+        assert_eq!(directions, [1., -1.]);
+    }
 }
 
 fn family_from_stored_line(
@@ -397,6 +432,8 @@ impl Scene {
         let isolines =
             crate::entities::solid3d::clamp_header_isolines(self.session.document.header.isolines);
         let edge_smooth = self.display_settings.edge_smooth;
+        // Meshed here: a background mesh of what the handle held is stale.
+        self.models.pending_meshes.remove(&entity.common().handle);
         let mesh_seed = if matches!(
             &entity,
             EntityType::Solid3D(_)
@@ -827,6 +864,8 @@ impl Scene {
         let isolines =
             crate::entities::solid3d::clamp_header_isolines(self.session.document.header.isolines);
         let edge_smooth = self.display_settings.edge_smooth;
+        // Meshed here: a background mesh of what the handle held is stale.
+        self.models.pending_meshes.remove(&entity.common().handle);
         let mesh_seed = if matches!(
             &entity,
             EntityType::Solid3D(_)
@@ -1090,6 +1129,7 @@ impl Scene {
             self.models.meshes.remove(handle);
             self.models.block_meshes.remove(handle);
             self.models.solid_models.remove(handle);
+            self.models.pending_meshes.remove(handle);
         }
         // The overwhelmingly common Undo/Redo target is 2-D geometry. Return
         // before scanning every Layout object just to discover there is no mesh
@@ -1909,6 +1949,21 @@ impl Scene {
         Some(b)
     }
 
+    /// LAYLOCKFADECTL on a fill: its colour, a gradient's second colour and
+    /// its backdrop fade toward the background, as the lines on a locked
+    /// layer do (`layer_lock_fade`).
+    fn fade_locked_fill(&self, model: &mut HatchModel, backdrop: Option<&mut HatchModel>, bg: [f32; 4]) {
+        use crate::scene::cache::block_cache::layer_lock_fade;
+        let options = self.display_settings.display_options;
+        model.color = layer_lock_fade(model.color, bg, options);
+        if let model::hatch_model::HatchPattern::Gradient { color2, .. } = &mut model.pattern {
+            *color2 = layer_lock_fade(*color2, bg, options);
+        }
+        if let Some(backdrop) = backdrop {
+            backdrop.color = layer_lock_fade(backdrop.color, bg, options);
+        }
+    }
+
     /// `model` synced to its entity's current display style: the fill and
     /// its optional background (HATCHBACKGROUNDCOLOR) backdrop.
     #[allow(clippy::too_many_arguments)]
@@ -1985,6 +2040,9 @@ impl Scene {
                 }
             }
         }
+        if entity.is_some_and(|e| crate::scene::view::render::layer_locked(&self.session.document, e)) {
+            self.fade_locked_fill(&mut m, backdrop.as_mut(), hatch_bg);
+        }
         m.color = self.count_color(handle, m.color, self.current_bg());
         if let Some(b) = &mut backdrop {
             b.color = self.count_color(handle, b.color, self.current_bg());
@@ -2024,8 +2082,8 @@ impl Scene {
         // synced_hatch_models is cached on geometry_epoch and the GPU
         // upload is keyed on geometry_epoch only (see render.rs — hatch
         // buffers are "static"). Don't view-cull here; the per-frame
-        // skip flag in compute_hatch_lod handles frustum + sub-pixel
-        // culling at draw time, which keeps the GPU upload set stable
+        // state in compute_hatch_lod handles the frustum cull and the dot of
+        // a fill under 2 px at draw time, which keeps the GPU upload set stable
         // across pan/zoom.
         //
         // Every content viewport supplies the block it renders. Do not depend
@@ -2637,6 +2695,34 @@ impl Scene {
                 model.effective_layer = Some(std::sync::Arc::from(
                     context.effective_layer(&source_hatch.common.layer),
                 ));
+                // On screen, a fill on a locked layer, or placed by a reference
+                // on one at any depth, fades as the lines of that reference do.
+                // A plot does not fade.
+                let locked = |layer: &str| crate::scene::view::render::layer_locked_by_name(document, layer);
+                if !plot_only
+                    && (model.effective_layer.as_deref().is_some_and(locked)
+                        || context.insert_path.iter().any(|insert| locked(&insert.common.layer)))
+                {
+                    self.fade_locked_fill(&mut model, None, hatch_bg);
+                }
+                // A fill inside a referenced drawing fades by XDWGFADECTL, as
+                // the reference's lines do (#4793).
+                let in_xref = context.insert_path.iter().any(|insert| {
+                    document
+                        .block_records
+                        .get(&insert.block_name)
+                        .is_some_and(|record| record.flags.is_xref || record.flags.is_xref_overlay)
+                });
+                if !plot_only && in_xref {
+                    use crate::scene::cache::block_cache::xref_fade;
+                    let options = self.display_settings.display_options;
+                    model.color = xref_fade(model.color, hatch_bg, options);
+                    if let crate::scene::model::hatch_model::HatchPattern::Gradient { color2, .. } =
+                        &mut model.pattern
+                    {
+                        *color2 = xref_fade(*color2, hatch_bg, options);
+                    }
+                }
                 if let Some((report, palette)) = &constraint_display {
                     if let Some(mut color) =
                         self.constraint_display_color(report, context.root_handle, palette)
@@ -3810,6 +3896,10 @@ impl Scene {
                 | EntityType::PolygonMesh(_)
                 | EntityType::PolyfaceMesh(_) => {
                     let handle = e.common().handle;
+                    // Its mesh is being built off the UI thread: never here.
+                    if self.models.pending_meshes.contains(&handle) {
+                        return None;
+                    }
                     // Incremental (post-xref) pass: leave already-tessellated
                     // host solids untouched, only build the newly merged ones.
                     if incremental

@@ -1432,7 +1432,10 @@ impl OpenCADStudio {
     ) -> Option<&'a ocs_plugin_api::dialog::DialogControl> {
         for control in controls {
             match control {
-                ocs_plugin_api::dialog::DialogControl::Tabs { id, .. } if id == control_id => {
+                ocs_plugin_api::dialog::DialogControl::Tabs { id, .. }
+                | ocs_plugin_api::dialog::DialogControl::Popup { id, .. }
+                    if id == control_id =>
+                {
                     return Some(control);
                 }
                 ocs_plugin_api::dialog::DialogControl::Row { controls, .. }
@@ -1440,7 +1443,8 @@ impl OpenCADStudio {
                 | ocs_plugin_api::dialog::DialogControl::Fields { controls, .. }
                 | ocs_plugin_api::dialog::DialogControl::Tabs {
                     pages: controls, ..
-                } => {
+                }
+                | ocs_plugin_api::dialog::DialogControl::Popup { controls, .. } => {
                     if let Some(found) = Self::panel_control(controls, control_id) {
                         return Some(found);
                     }
@@ -1541,7 +1545,7 @@ impl OpenCADStudio {
             ) => {
                 Err(bad_kind("click"))
             }
-            (DialogControl::Checkbox { .. }, "change") => {
+            (DialogControl::Checkbox { .. } | DialogControl::Popup { .. }, "change") => {
                 // The schema contract is the RAW shape (a plain boolean);
                 // the tagged `{"Bool": …}` DialogValue JSON is tolerated.
                 let pick = req["value"].get("Bool").unwrap_or(&req["value"]);
@@ -3268,6 +3272,7 @@ impl OpenCADStudio {
                         | C::Row { controls, .. }
                         | C::Column { controls, .. }
                         | C::Tabs { pages: controls, .. }
+                        | C::Popup { controls, .. }
                             if control.id() != Some(id) =>
                         {
                             find(controls, id)
@@ -3315,7 +3320,7 @@ impl OpenCADStudio {
                                 D::ButtonClick(id, action.clone())
                             }
                             _ if button => return Err(invalid()),
-                            C::Checkbox { .. } => D::BoolToggle(
+                            C::Checkbox { .. } | C::Popup { .. } => D::BoolToggle(
                                 id,
                                 match value {
                                     "1" | "true" => true,
@@ -3901,6 +3906,21 @@ impl OpenCADStudio {
                 // Create Surface from DEM with the file given (no window).
                 if let Some(path) = string(req, "value")?.strip_prefix("dem=") {
                     return Ok(self.on_surface_dialog(D::DemFile(path.into())));
+                }
+                // The Grading menu's windows: Create Grading Group ("name=",
+                // "name_open", "number_style=", "start=", "increment=",
+                // "description=", "auto_surface=on|off", "use_group_name=",
+                // "style=", "spacing=", "angle=", "base_surface=on|off",
+                // "base=<surface>"), Select Grading Group ("site=",
+                // "group=", "create_group"), Select Surface ("surface="),
+                // Grading layer ("layer=", "layer_open"), Select a Criteria
+                // Set ("set="), Grading Criteria ("name=", "description="),
+                // Auto-Balance Volumes ("required="); "ok", "cancel".
+                if self.active_modal == Some(K::Grading) || self.focus_dialog(K::Grading) {
+                    let spec = string(req, "value")?;
+                    let (key, value) = spec.split_once('=').unwrap_or((spec, ""));
+                    let message = self.grading_automation(key, value).ok_or_else(|| failure("invalid_value", spec))?;
+                    return Ok(self.update(message));
                 }
                 let kind = [K::CreateSurface, K::GradingGroupSelect, K::CorridorSurfaces, K::CropSurface]
                     .into_iter()
@@ -6457,6 +6477,17 @@ impl OpenCADStudio {
                         _ => {}
                     }
                 }
+                #[cfg(not(target_arch = "wasm32"))]
+                {
+                    use crate::ui::window::ifc_plan::preview::{Change, Event};
+                    let change = if req.get("dragging").and_then(Value::as_bool) == Some(true) {
+                        Change::Drag
+                    } else {
+                        Change::Release
+                    };
+                    return Ok(self.refresh_ifc_preview(Event::Refresh(change)));
+                }
+                #[cfg(target_arch = "wasm32")]
                 return Ok(Task::none());
             }
             // Read what an open native dialog shows (#4839): `dialog` names it

@@ -54,6 +54,9 @@ impl OpenCADStudio {
             Some(K::ArrayClassic) => crate::t!("Array").into_owned(),
             Some(K::ConformSurface) => crate::t!("Surface Conformance").into_owned(),
             Some(K::CompositeSurface) => crate::t!("Create Composite Surface").into_owned(),
+            Some(K::SurfaceElevations) => crate::t!("Elevation Colors").into_owned(),
+            Some(K::ShrinkWrap) => crate::t!("Shrink Wrap").into_owned(),
+            Some(K::SurfaceOffset) => crate::t!("Offset Surface").into_owned(),
             Some(K::ConformString) => crate::t!("String Conformance").into_owned(),
             Some(K::ConformDrainage) => crate::t!("Drainage Conformance").into_owned(),
             Some(K::McExport) => crate::t!("Machine Control Export").into_owned(),
@@ -105,6 +108,7 @@ impl OpenCADStudio {
             Some(K::GradingGroupSelect) => crate::t!("Select Grading Group").into_owned(),
             Some(K::CorridorSurfaces) => crate::t!("Create Corridor Surfaces").into_owned(),
             Some(K::CropSurface) => crate::t!("Create Cropped Surface").into_owned(),
+            Some(K::Grading) => self.dialogs.grading_dialogs.windows.last().map_or_else(String::new, |w| w.title()),
             // The window's title follows the page it shows over Create
             // Parcels (measured: each is its own window there).
             Some(K::ParcelCreate) if self.dialogs.parcel_dialogs.create.as_ref().is_some_and(|w| w.site_props.is_some()) => {
@@ -509,8 +513,7 @@ impl OpenCADStudio {
                                         .map(|p| p.display().to_string()),
                                     plugins: crate::plugin::external::plugins_dir()
                                         .map(|p| p.display().to_string()),
-                                    autosave: crate::config::config_dir()
-                                        .map(|_| std::env::temp_dir().display().to_string()),
+                                    autosave: Some(self.save_file_folder().display().to_string()),
                                     fonts: crate::io::font_repo::fonts_dir()
                                         .map(|p| p.display().to_string()),
                                     color_books: crate::ui::color_select::book::folder()
@@ -601,11 +604,23 @@ impl OpenCADStudio {
                     crate::ui::window::conform_surface::view_window(state, flow)
                 })
             }
+            super::super::ModalKind::SurfaceElevations => {
+                let state = self.dialogs.surface_elevations_dialog.as_ref()?;
+                automatic_flow(ex, |flow| crate::ui::window::surface_elevations::view_window(state, flow))
+            }
+            super::super::ModalKind::ShrinkWrap => {
+                let state = self.dialogs.shrink_wrap_dialog.as_ref()?;
+                automatic_flow(ex, |flow| crate::ui::window::shrink_wrap::view_window(state, flow))
+            }
             super::super::ModalKind::CompositeSurface => {
                 let state = self.dialogs.composite_surface_dialog.as_ref()?;
                 automatic_flow(ex, |flow| {
                     crate::ui::window::composite_surface::view_window(state, flow)
                 })
+            }
+            super::super::ModalKind::SurfaceOffset => {
+                let state = self.dialogs.surface_offset_dialog.as_ref()?;
+                automatic_flow(ex, |flow| crate::ui::window::surface_offset::view_window(state, flow))
             }
             super::super::ModalKind::ConformString => {
                 let state = self.dialogs.conform_string_dialog.as_ref()?;
@@ -673,9 +688,10 @@ impl OpenCADStudio {
                 )
             }),
             super::super::ModalKind::UpdateNotice => {
-                let latest = self.lifecycle.update_notice_version.as_deref().unwrap_or("?");
+                let latest = self.lifecycle.update_notice_version.as_deref();
                 let body = self.lifecycle.update_notice_body.as_deref().unwrap_or("");
-                sized_flow(ex, 560, 460, |flow| {
+                let (w, h) = if latest.is_some() { (560, 460) } else { (420, 220) };
+                sized_flow(ex, w, h, |flow| {
                     crate::ui::window::update_notice::view_window(
                         latest,
                         body,
@@ -968,6 +984,11 @@ impl OpenCADStudio {
                     sized_flow(ex, 420, if state.site_only { 260 } else { 380 }, |flow| crate::ui::window::parcel_dialogs::view_renumber(state, flow))
                 }
             }
+            super::super::ModalKind::Grading => {
+                let state = self.dialogs.grading_dialogs.windows.last()?;
+                let (w, h) = state.size();
+                sized_flow(ex, w, h, |flow| crate::ui::window::grading_dialogs::view_window(state, flow))
+            }
             super::super::ModalKind::CropSurface => {
                 let state = self.dialogs.surface_dialogs.crop.as_ref()?;
                 sized_flow(ex, 560, 560, |flow| crate::ui::window::surface_dialogs::view_crop(state, flow))
@@ -1217,7 +1238,7 @@ impl OpenCADStudio {
                 let state = self.dialogs.import_dialogs.ifc_plan.as_ref()?;
                 sized_flow(
                     ex,
-                    780,
+                    if cfg!(target_arch = "wasm32") { 780 } else { 1140 },
                     674,
                     |flow| crate::ui::window::ifc_plan::view(state, flow),
                 )
@@ -1366,7 +1387,7 @@ impl OpenCADStudio {
             super::super::ModalKind::PlotPreview => {
                 let page = self.plot_ui.plot_preview.as_ref()?;
                 sized_flow(ex, 900, 680, |flow| {
-                    crate::ui::window::plot::view_preview(page, flow)
+                    crate::ui::window::plot::view_preview(page, self.plot_ui.plot_preview_fit, flow)
                 })
             }
             super::super::ModalKind::PrintAll => sized_flow(ex, 760, 480, |flow| {
@@ -1955,6 +1976,7 @@ impl OpenCADStudio {
                                 .session.document
                                 .text_styles
                                 .iter()
+                                .filter(|style| !style.is_shape_file && !style.name.is_empty())
                                 .map(|style| (style.name.clone(), style.handle))
                                 .collect(),
                             linetypes: tab
@@ -2180,6 +2202,13 @@ impl OpenCADStudio {
                     .clone()
                     .unwrap_or_else(|| (Vec::new(), 0));
                 automatic_flow(ex, |flow| layer_delete_warning_window(&names, count, flow))
+            }
+            super::super::ModalKind::Unsaved if self.quit_list_shown() => {
+                let lines = self.quit_list_lines();
+                let busy = self.pending.quit_list.applying;
+                sized_flow(ex, 640, 720, |flow| {
+                    crate::ui::window::close_drawings::view(&lines, busy, flow)
+                })
             }
             super::super::ModalKind::Unsaved => {
                 let tab_name = match &self.pending.pending_close {

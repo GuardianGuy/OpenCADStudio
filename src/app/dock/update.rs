@@ -243,6 +243,7 @@ impl OpenCADStudio {
             }
             DockMsg::Close(crate::ui::dock::PanelId::TraverseEditor) => return self.close_traverse_editor(),
             DockMsg::Close(crate::ui::dock::PanelId::ParcelLayoutTools) => return self.close_parcel_layout(),
+            DockMsg::Close(crate::ui::dock::PanelId::GradingTools) => return self.close_grading_tools(),
             DockMsg::Close(id) => return self.dock_set_open(id, false),
             DockMsg::Hover(_)
             | DockMsg::HoverEnd(_)
@@ -487,13 +488,11 @@ impl OpenCADStudio {
                     self.dock_ui.dock_title_hover = None;
                     match self.dock_ui.dock.float_rect(panel) {
                         Some(f) => (iced::Vector::new(origin.x - f.x, origin.y - f.y), f.bar),
-                        None => (
-                            iced::Vector::new(
-                                (self.dock_ui.dock.width(panel, self.win_size.0) * 0.5).min(120.0),
-                                14.0,
-                            ),
-                            self.dock_ui.dock.location(panel).map_or(DockSide::Left, |(s, _)| s),
-                        ),
+                        None => {
+                            let side =
+                                self.dock_ui.dock.location(panel).map_or(DockSide::Left, |(s, _)| s);
+                            (self.dock_docked_grab(panel, side, origin), side)
+                        }
                     }
                 } else {
                     (grab, bar)
@@ -789,6 +788,10 @@ impl OpenCADStudio {
                     PanelId::TraverseEditor => self.palettes.traverse.open = true,
                     PanelId::ParcelLayoutTools => self.palettes.parcel_layout.open = true,
                     PanelId::ParcelLayoutParameters => self.palettes.parcel_layout.parameters_open = true,
+                    PanelId::GradingTools => self.dialogs.grading_dialogs.tools.open = true,
+                    PanelId::GradingVolumeTools => self.dialogs.grading_dialogs.volume.open = true,
+                    PanelId::GradingEditor => self.dialogs.grading_dialogs.editor.open = true,
+                    PanelId::GradingElevationEditor => self.dialogs.grading_dialogs.elevations.open = true,
                     PanelId::CommandHistory => {
                         self.panels_shown.show_command_history = true;
                         self.sync_command_history_panel();
@@ -908,6 +911,10 @@ impl OpenCADStudio {
             PanelId::TraverseEditor => self.palettes.traverse.open = false,
             PanelId::ParcelLayoutTools => self.palettes.parcel_layout.open = false,
             PanelId::ParcelLayoutParameters => self.palettes.parcel_layout.parameters_open = false,
+            PanelId::GradingTools => self.dialogs.grading_dialogs.tools.open = false,
+            PanelId::GradingVolumeTools => self.dialogs.grading_dialogs.volume.open = false,
+            PanelId::GradingEditor => self.dialogs.grading_dialogs.editor.open = false,
+            PanelId::GradingElevationEditor => self.dialogs.grading_dialogs.elevations.open = false,
             PanelId::CommandHistory => {
                 self.panels_shown.show_command_history = false;
                 self.save_config();
@@ -1122,6 +1129,10 @@ impl OpenCADStudio {
             PanelId::TraverseEditor => self.palettes.traverse.open,
             PanelId::ParcelLayoutTools => self.palettes.parcel_layout.open,
             PanelId::ParcelLayoutParameters => self.palettes.parcel_layout.parameters_open,
+            PanelId::GradingTools => self.dialogs.grading_dialogs.tools.open,
+            PanelId::GradingVolumeTools => self.dialogs.grading_dialogs.volume.open,
+            PanelId::GradingEditor => self.dialogs.grading_dialogs.editor.open,
+            PanelId::GradingElevationEditor => self.dialogs.grading_dialogs.elevations.open,
             PanelId::CommandHistory => self.panels_shown.show_command_history,
             PanelId::GraphicAttributes => self.panels_shown.show_graphic_attributes,
             PanelId::Plugin(num) => {
@@ -1146,7 +1157,7 @@ impl OpenCADStudio {
         } else {
             0.0
         };
-        let tab = &self.tabs[self.active_tab];
+        let tab = &self.tabs[self.main_window_tab_index()];
         let bottom = tab.dock_inset.map_or(0.0, |d| d.2);
         (self.win_size.0, tab.scene.selection.borrow().view.vp_size.1 + tabs + bottom)
     }
@@ -1184,7 +1195,9 @@ impl OpenCADStudio {
     /// Whether the drawing-tab bar sits over the drawing, between the
     /// docks, rather than across the window above them.
     pub(crate) fn doc_tabs_in_center(&self) -> bool {
-        self.panels_shown.show_file_tabs && !self.doc_tabs_ui.file_tabs_above_docks
+        self.panels_shown.show_file_tabs
+            && !self.doc_tabs_ui.file_tabs_above_docks
+            && !self.doc_tabs_ui.file_tabs_above_ribbon
     }
 
     /// The open pallets of group `gi` on `side`, top → bottom. Closed
@@ -1430,6 +1443,34 @@ impl OpenCADStudio {
             h = h.max(crate::ui::window::quick_calc::float_height().min(avail));
         }
         (self.dock_ui.dock.width(id, self.win_size.0), h)
+    }
+
+    /// Where the pointer holds docked `panel`, pressed at workspace point
+    /// `origin`, once it floats with its title bar on `side`: on that bar, as
+    /// far down as it was pressed on the docked pallet, inside the smaller
+    /// floating frame. Holding it by its middle threw the frame away from
+    /// the pointer (#5349).
+    fn dock_docked_grab(
+        &self,
+        panel: crate::ui::dock::PanelId,
+        side: crate::app::config::DockSide,
+        origin: iced::Point,
+    ) -> iced::Vector {
+        let (w, h) = self.dock_float_size(panel);
+        let half_bar = crate::ui::dock::DOCK_FLOAT_BAR_W * 0.5;
+        let x = match side {
+            crate::app::config::DockSide::Left => half_bar,
+            crate::app::config::DockSide::Right => w + half_bar,
+        };
+        let top = self.dock_shown_group(side).and_then(|gi| {
+            let panels = &self.dock_ui.dock.groups(side)[gi].panels;
+            self.dock_slot_spans(side)
+                .into_iter()
+                .find(|(pos, _, _)| panels.get(*pos) == Some(&panel))
+                .map(|(_, top, _)| top)
+        });
+        let y = top.map_or(14.0, |top| origin.y - top);
+        iced::Vector::new(x, y.clamp(14.0, (h - 14.0).max(14.0)))
     }
 
     /// Where a dragged pallet lands if released at workspace point `p`:

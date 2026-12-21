@@ -114,12 +114,20 @@ pub fn uncovered_runs(points: &[[f32; 3]], covers: &[&[[f32; 3]]]) -> Vec<Vec<[f
         _ => 0.25 * longest,
     }
     .max(1.0e-6);
+    // Only the stretch a cover spans covers: a point past a kept piece's
+    // end is removed however near that end it lies, so the mark reaches the
+    // cut rather than stopping a tolerance short of it (#5217).
     let distance = |p: [f32; 3]| {
         segments()
             .map(|(a, b)| {
                 let d = sub(b, a);
                 let len2 = dot(d, d);
-                let t = if len2 > 0.0 { (dot(sub(p, a), d) / len2).clamp(0.0, 1.0) } else { 0.0 };
+                let t = if len2 > 0.0 { dot(sub(p, a), d) / len2 } else { 0.0 };
+                let slack = if len2 > 0.0 { 0.01 * tolerance / len2.sqrt() } else { 0.0 };
+                if t < -slack || t > 1.0 + slack {
+                    return f32::INFINITY;
+                }
+                let t = t.clamp(0.0, 1.0);
                 let q = [a[0] + d[0] * t, a[1] + d[1] * t, a[2] + d[2] * t];
                 dot(sub(p, q), sub(p, q)).sqrt()
             })
@@ -142,6 +150,23 @@ pub fn uncovered_runs(points: &[[f32; 3]], covers: &[&[[f32; 3]]]) -> Vec<Vec<[f
     }
     let points = dense.as_slice();
     let covered: Vec<bool> = points.iter().map(|p| distance(*p) <= tolerance).collect();
+    // A covered neighbour lies up to a step short of the cut: move it along
+    // that step to where the cover stops, so the mark ends at the cut (#5359).
+    let cut = |mut kept: [f32; 3], mut gone: [f32; 3]| {
+        for _ in 0..32 {
+            let mid = [
+                (kept[0] + gone[0]) * 0.5,
+                (kept[1] + gone[1]) * 0.5,
+                (kept[2] + gone[2]) * 0.5,
+            ];
+            if distance(mid) <= tolerance {
+                kept = mid;
+            } else {
+                gone = mid;
+            }
+        }
+        kept
+    };
     let mut runs = Vec::new();
     let mut i = 0;
     while i < points.len() {
@@ -149,13 +174,22 @@ pub fn uncovered_runs(points: &[[f32; 3]], covers: &[&[[f32; 3]]]) -> Vec<Vec<[f
             i += 1;
             continue;
         }
+        let first_gone = i;
         let start = i.saturating_sub(1);
         while i < points.len() && !covered[i] {
             i += 1;
         }
         let end = i.min(points.len() - 1);
         if end > start {
-            runs.push(points[start..=end].to_vec());
+            let mut run = points[start..=end].to_vec();
+            if start < first_gone {
+                run[0] = cut(points[start], points[start + 1]);
+            }
+            if i < points.len() {
+                let last = run.len() - 1;
+                run[last] = cut(points[end], points[end - 1]);
+            }
+            runs.push(run);
         }
     }
     runs

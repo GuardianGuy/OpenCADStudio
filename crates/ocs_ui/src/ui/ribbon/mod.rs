@@ -92,13 +92,14 @@ fn dropdown_breaks(id: &str) -> &'static [&'static str] {
         "SURFACES_DROPDOWN" => &["CREATESURFACEGRIDFROMDEM", "CREATEDETACHEDGRADINGSURF"],
         "PARCEL_DROPDOWN" => &["CREATEPARCELFROMOBJECTS"],
         "FEATURE_LINE_DROPDOWN" => &["CREATEFEATURELINES"],
+        "GRADING_DROPDOWN" => &["CREATEGRADINGGROUP"],
         _ => &[],
     }
 }
 
 fn hash_tool_layout(tool: &ToolDef, hasher: &mut impl Hasher) {
     tool.id.hash(hasher);
-    t!(tool.label).as_ref().hash(hasher);
+    crate::ui::popup::view_direction_popup::tool_label(tool.id, tool.label).as_ref().hash(hasher);
 }
 
 fn hash_item_layout(item: &RibbonItem, hasher: &mut impl Hasher) {
@@ -727,7 +728,7 @@ impl Ribbon {
             plugin_context_on: Default::default(),
             plugin_context_prev: None,
             block_testing: None,
-            xref_fade: 50,
+            xref_fade: 70,
             text_find: String::new(),
             text_height: String::new(),
             text_height_editing: false,
@@ -1526,8 +1527,13 @@ impl Ribbon {
             self.open_dropdown = None;
         } else {
             self.open_dropdown = Some(id.to_string());
-            // Another panel's slide-out closes the peek.
-            if draw_panel::panel_for_dropdown(id).is_some_and(|panel| panel.id == id) {
+            // Another panel's slide-out closes the peek. The tool area of a
+            // ribbon minimized to tabs holds the panel, so it stays open
+            // under the slide-out (#5324).
+            let in_tool_area = self.layout.minimize == RibbonMinimize::Tabs && self.popup_open();
+            if !in_tool_area
+                && draw_panel::panel_for_dropdown(id).is_some_and(|panel| panel.id == id)
+            {
                 self.close_popup();
             }
         }
@@ -1559,7 +1565,7 @@ impl Ribbon {
         // From a submenu back to its slide-out, unless that one is pinned
         // and shows anyway.
         let pinned = draw_panel::panel_for_dropdown(parent)
-            .is_some_and(|panel| self.layout.pinned_slideouts.contains(panel.key));
+            .is_some_and(|panel| self.slide_out_pinned(panel.key));
         self.slide.closed(false);
         // In a peek, from a submenu back to the peek.
         if self.collapsed_open.is_some() {
@@ -1602,7 +1608,11 @@ impl Ribbon {
     }
 
     pub fn select_dropdown_item(&mut self, dropdown_id: &'static str, cmd: &'static str) {
-        self.last_cmd.insert(dropdown_id, cmd);
+        // A style manager at the foot of a list opens its window; the face
+        // keeps the tool last drawn with (#5216).
+        if !matches!(cmd, "STYLE" | "DIMSTYLE" | "MLEADERSTYLE") {
+            self.last_cmd.insert(dropdown_id, cmd);
+        }
         self.close_dropdown();
     }
 
@@ -2400,9 +2410,11 @@ impl Ribbon {
         // The tab's panels, and the floating ones, whose dropdowns open from
         // any tab.
         let floating = self.floating_groups();
+        let docked = self.docked_groups();
         let groups = self
             .groups_for(self.active)
-            .chain(floating.iter().map(|(_, group, _)| *group));
+            .chain(floating.iter().map(|(_, group, _)| *group))
+            .chain(docked.iter().map(|(group, _)| *group));
         let mut items_list: Option<Vec<(&'static str, &'static str, IconKind)>> = None;
         let mut dd_default = "";
         let mut dd_id: &'static str = "";
@@ -2446,6 +2458,13 @@ impl Ribbon {
                 cmd,
             },
         );
+        if let Some(anchor) =
+            crate::ui::wrap_bar::dropdown_bounds(open_id).filter(|_| self.docked_dropdown(open_id))
+        {
+            return Some(dropdown_backdrop(docked::place_at_arrow(
+                panel, anchor, panel_w, win,
+            )));
+        }
         let (align_right, h_pad, top) = self.dd_anchor(open_id, panel_w, win.0);
         Some(dropdown_backdrop(position_ribbon_dropdown(
             panel,

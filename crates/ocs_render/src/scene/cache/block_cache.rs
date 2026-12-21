@@ -1513,48 +1513,11 @@ fn build_defn_from_record(
     let xref_override = (br.flags.is_xref || br.flags.is_xref_overlay || br.name.contains('|'))
         && doc.drawing_variable("XREFOVERRIDE").is_some_and(|value| value.trim() == "1");
 
-    let cap = br.entity_handles.len();
-    let mut subs: Vec<LocalSub> = Vec::with_capacity(cap);
-    // How many subs each member contributed, in member order.
-    let mut produced: Vec<u32> = Vec::with_capacity(cap);
-    if cap >= 128 {
-        let chunks: Vec<(Vec<LocalSub>, Vec<u32>)> = br
-            .entity_handles
-            .par_chunks(64)
-            .map(|chunk| {
-                let mut local = Vec::with_capacity(chunk.len());
-                let mut counts = Vec::with_capacity(chunk.len());
-                for &eh in chunk {
-                    let before = local.len();
-                    append_defn_entity(
-                        doc,
-                        eh,
-                        excluded,
-                        annotation_scale_handle,
-                        all_visible,
-                        anno_scale,
-                        member_scale,
-                        bg_color,
-                        viewport,
-                        depth_map,
-                        solid_snaps,
-                        complex_possible,
-                        &mut local,
-                        display_options,
-                        xref_override,
-                    );
-                    counts.push((local.len() - before) as u32);
-                }
-                (local, counts)
-            })
-            .collect();
-        for (chunk, counts) in chunks {
-            subs.extend(chunk);
-            produced.extend(counts);
-        }
-    } else {
-        for &eh in &br.entity_handles {
-            let before = subs.len();
+    // The picture of a table: its texts are cells', where a word wider than
+    // the cell breaks inside, as it does in a table drawn from its cells.
+    let cells = br.name.get(..2).is_some_and(|start| start.eq_ignore_ascii_case("*T"));
+    let append = |eh: Handle, subs: &mut Vec<LocalSub>| {
+        crate::entities::mtext::laid_out_as_cell_text(cells, || {
             append_defn_entity(
                 doc,
                 eh,
@@ -1568,10 +1531,40 @@ fn build_defn_from_record(
                 depth_map,
                 solid_snaps,
                 complex_possible,
-                &mut subs,
+                subs,
                 display_options,
                 xref_override,
-            );
+            )
+        })
+    };
+
+    let cap = br.entity_handles.len();
+    let mut subs: Vec<LocalSub> = Vec::with_capacity(cap);
+    // How many subs each member contributed, in member order.
+    let mut produced: Vec<u32> = Vec::with_capacity(cap);
+    if cap >= 128 {
+        let chunks: Vec<(Vec<LocalSub>, Vec<u32>)> = br
+            .entity_handles
+            .par_chunks(64)
+            .map(|chunk| {
+                let mut local = Vec::with_capacity(chunk.len());
+                let mut counts = Vec::with_capacity(chunk.len());
+                for &eh in chunk {
+                    let before = local.len();
+                    append(eh, &mut local);
+                    counts.push((local.len() - before) as u32);
+                }
+                (local, counts)
+            })
+            .collect();
+        for (chunk, counts) in chunks {
+            subs.extend(chunk);
+            produced.extend(counts);
+        }
+    } else {
+        for &eh in &br.entity_handles {
+            let before = subs.len();
+            append(eh, &mut subs);
             produced.push((subs.len() - before) as u32);
         }
     }
@@ -1764,7 +1757,7 @@ fn append_defn_entity(
     // here (`None`), so one walked space cannot bake its hides into the
     // block definitions every other space draws. Graph walks apply the
     // walk per instance instead.
-    if crate::scene::render_graph::block_member_layer_hidden(doc, &entity.common().layer, None) {
+    if crate::scene::render_graph::block_member_layer_hidden(doc, entity, None) {
         return;
     }
     // Annotative scale representation: bake only the current scale's copy
@@ -2785,7 +2778,8 @@ fn proto_numeric_key(
         | ((insert_layer_locked as u8) << 1)
         | ((selected as u8) << 2)
         | ((is_xref as u8) << 3)
-        | ((suppress_root_points as u8) << 4);
+        | ((suppress_root_points as u8) << 4)
+        | ((ins_layer.off as u8) << 5);
     ProtoNumericKey {
         linear: [
             matrix[0][0].to_bits(),
@@ -2948,6 +2942,7 @@ fn nested_prototype_key(
     style.extend(ctx.l0.pat.map(f32::to_bits));
     style.push(ctx.l0.lw_px.to_bits());
     style.push(ctx.l0_plottable as u32);
+    style.push(ctx.l0.off as u32);
     style.push(ctx.plot_visible as u32);
     style.push(ctx.insert_layer_locked as u32);
     style.push(ctx.pslt_factor.to_bits());
@@ -3008,7 +3003,7 @@ pub struct DisplayOptions {
 
 impl Default for DisplayOptions {
     fn default() -> Self {
-        Self { layer_lock: 50, xref: 50, refedit: 70, field_display: true, ole_hide: 0, image_frame: crate::scene::frame::DEFAULT_PROFILE_IMAGE_FRAME }
+        Self { layer_lock: 50, xref: 70, refedit: 70, field_display: true, ole_hide: 0, image_frame: crate::scene::frame::DEFAULT_PROFILE_IMAGE_FRAME }
     }
 }
 
@@ -3564,7 +3559,22 @@ fn expand_defn(
                     layer0: ctx.l0,
                     layer0_aci: ctx.l0_aci,
                 };
-                let nested_style = nref.style.resolve(parent_style);
+                let mut nested_style = nref.style.resolve(parent_style);
+                // A reference on a locked layer, or inside one, fades the
+                // colours its members inherit (ByBlock, layer 0), as the outer
+                // reference's are faded: once, so not what it takes from a
+                // holder already faded.
+                if !ctx.selected && (ctx.insert_layer_locked || nref.layer_locked) {
+                    let fade = |color: [f32; 4]| {
+                        fade_toward_bg(crate::scene::view::render::adapt_to_bg(color, ctx.bg_color), ctx.bg_color)
+                    };
+                    if !(ctx.insert_layer_locked && nref.style.inherits_color()) {
+                        nested_style.insert.0 = fade(nested_style.insert.0);
+                    }
+                    if !(ctx.insert_layer_locked && nref.style.inherits_layer0()) {
+                        nested_style.layer0.color = fade(nested_style.layer0.color);
+                    }
+                }
                 let (ins_complex, l0_complex) = nref
                     .complex_style
                     .resolve(&ctx.ins_complex, &ctx.l0_complex);
@@ -3639,6 +3649,12 @@ fn expand_defn(
                 }
                 let Some(nested_defn) = ctx.cache.defn(&nref.block_name) else {
                     continue;
+                };
+                // A reference attached inside a block fades as a reference,
+                // under the block as at the top (#4793).
+                let inner_ctx = ExpandCtx {
+                    is_xref: inner_ctx.is_xref || nested_defn.is_xref,
+                    ..inner_ctx
                 };
                 let world = nref
                     .instance_offsets
@@ -3872,6 +3888,23 @@ fn resolve_color(lw: &LocalWire, ctx: &ExpandCtx, byblock: bool, l0: bool) -> [f
     // needs the current INSERT-layer fade applied here.
     let inherited_color = byblock || l0;
     if !ctx.selected && (lw.layer_locked || (ctx.insert_layer_locked && !inherited_color)) {
+        color = fade_toward_bg(color, ctx.bg_color);
+    }
+    color
+}
+
+/// The fades `resolve_color` gives a wire's own colour, for a glyph that keeps
+/// a colour of its own (an inline `\C` run): XDWGFADECTL in a reference,
+/// LAYLOCKFADECTL on a locked layer or under a reference on one.
+fn fade_own_glyph_color(color: [f32; 4], lw: &LocalWire, ctx: &ExpandCtx) -> [f32; 4] {
+    if ctx.selected {
+        return color;
+    }
+    let mut color = color;
+    if ctx.is_xref {
+        color = xref_fade(color, ctx.bg_color, ctx.display_options);
+    }
+    if lw.layer_locked || ctx.insert_layer_locked {
         color = fade_toward_bg(color, ctx.bg_color);
     }
     color
@@ -4530,6 +4563,11 @@ fn emit_wire(
         && lw.details().pick_tris.is_empty()
         && lw.snap_pts.is_empty()
     {
+        return;
+    }
+    // A member on layer 0 shows on the layer of the reference that places it;
+    // that layer being off hides it, and only it.
+    if lw.plot_l0 && ctx.l0.off {
         return;
     }
 
@@ -5194,7 +5232,10 @@ fn emit_wire(
         {
             [final_color[0], final_color[1], final_color[2]]
         } else {
-            [tv.color[0], tv.color[1], tv.color[2]]
+            // Its own colour, faded as the base colour is: a run of a
+            // reference or on a locked layer fades with the rest of it.
+            let color = fade_own_glyph_color(tv.color, lw, ctx);
+            [color[0], color[1], color[2]]
         };
         entry
             .text_verts
@@ -5592,6 +5633,7 @@ mod compact_nested_tests {
                 pat_len: 0.0,
                 pat: [0.0; 8],
                 lw_px: 1.0,
+                off: false,
             },
             0,
             true,
@@ -5655,7 +5697,7 @@ mod compact_nested_tests {
                 0.0,
                 [0.0; 8],
                 1.0,
-                InheritStyle { color: [1.0; 4], pat_len: 0.0, pat: [0.0; 8], lw_px: 1.0 },
+                InheritStyle { color: [1.0; 4], pat_len: 0.0, pat: [0.0; 8], lw_px: 1.0, off: false },
                 0,
                 true,
                 false,
@@ -5734,6 +5776,7 @@ mod compact_nested_tests {
                 pat_len: 0.0,
                 pat: [0.0; 8],
                 lw_px: 1.0,
+                off: false,
             },
             0,
             true,
@@ -6020,6 +6063,7 @@ mod metrics_depth_tests {
             pat_len: 1.0,
             pat: [0.0; 8],
             lw_px: 1.0,
+            off: false,
         };
 
         let result = expand_insert(
@@ -6234,6 +6278,7 @@ mod stroke_run_tests {
                 pat_len: 0.0,
                 pat: [0.0; 8],
                 lw_px: 1.0,
+                off: false,
             },
             0,
             true,

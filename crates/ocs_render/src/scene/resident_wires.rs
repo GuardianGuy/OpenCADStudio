@@ -26,7 +26,7 @@ impl Scene {
         let mut seen = HashSet::default();
         let shared: usize = primary.iter().map(|(_, _, _, index)| index)
             .chain(base.iter().map(|(_, _, index)| index))
-            .chain(overlay.iter().map(|(_, _, _, _, index)| index))
+            .chain(overlay.iter().map(|cache| &cache.index))
             .filter(|index| seen.insert(Arc::as_ptr(index)))
             .map(|index| index.estimated_bytes())
             .sum();
@@ -854,7 +854,7 @@ impl Scene {
         let ratio = crate::scene::convert::tess::complex_linetype_anno(
             &self.session.document,
             anno,
-            self.viewport_lt_for(anno_scale_override),
+            self.viewport_lt_for(anno_scale_override).map(|lt| lt.factor),
         );
         (ratio.to_bits() as u64 | 1 << 40).wrapping_mul(0xD6E8_FEB8_6659_FD93)
     }
@@ -998,7 +998,7 @@ impl Scene {
             mix(self
                 .tessellation.viewport_complex_lt
                 .get()
-                .map_or(u64::MAX, |factor| factor.to_bits() as u64));
+                .map_or(u64::MAX, |lt| lt.key()));
         }
         // quantized_wpp removed: GPU analytical rendering for circles/arcs/
         // ellipses makes tessellation zoom-independent, so the resident set is
@@ -1482,6 +1482,21 @@ impl Scene {
         }
         let visibility_only = self.visibility_changes_only_since(cached_epoch);
         let preserve_hidden = visibility_only && !Self::low_memory_viewing();
+        // A level of detail gathering these wires lets them go first: held
+        // by it alone, the set is not shared.
+        let shared_header_bytes = if shared_header_bytes != 0 {
+            let sets = self.tessellation.resident_wire_sets.borrow();
+            sets.get(&key).map_or(shared_header_bytes, |entry| {
+                crate::scene::pipeline::wire_lod::let_go_wires(&entry.wires);
+                if Arc::strong_count(&entry.wires) > 1 {
+                    entry.wires.len().saturating_mul(std::mem::size_of::<WireModel>())
+                } else {
+                    0
+                }
+            })
+        } else {
+            0
+        };
         // A background index can briefly own the old list. For a small edit
         // and a bounded list, copy the wire headers and keep their geometry
         // shared so this edit can still patch the existing GPU buffers.
@@ -1501,8 +1516,12 @@ impl Scene {
                 removed.gen,
                 removed.estimated_bytes,
                 // A set seeded from another scale's is shared: copy its
-                // wire headers on all cores (geometry stays shared).
-                match Arc::try_unwrap(removed.wires) {
+                // wire headers on all cores (geometry stays shared). A level
+                // of detail that started gathering it since lets it go.
+                match {
+                    crate::scene::pipeline::wire_lod::let_go_wires(&removed.wires);
+                    Arc::try_unwrap(removed.wires)
+                } {
                     Ok(wires) => wires,
                     Err(shared) => {
                         use crate::par::prelude::*;
@@ -1541,19 +1560,6 @@ impl Scene {
                 cache
             })
         };
-        // Solids and surfaces can include block references in their visible
-        // construction history. Keep their normal tessellation context too.
-        let uses_blocks = |entity: &EntityType| {
-            matches!(
-                entity,
-                EntityType::Insert(_)
-                    | EntityType::Dimension(_)
-                    | EntityType::MultiLeader(_)
-                    | EntityType::Table(_)
-                    | EntityType::Solid3D(_)
-                    | EntityType::Surface(_)
-            )
-        };
         let empty_sel: HashSet<Handle> = HashSet::default();
         let mut new_runs: HashMap<Handle, Vec<WireModel>> = HashMap::default();
         let mut memo_updates: Vec<(Handle, MemoRun)> = Vec::new();
@@ -1563,11 +1569,16 @@ impl Scene {
         // back from the memo, provided it was built under this display context.
         let avp = self.model_style_viewport(style_viewport);
         self.drop_memos_for_moved_depths();
-        let memo_ok = !styled
-            && self.tessellation.resident_tess_guard.get()
-            == tess_memo_guard(None, anno, annotation_scale_handle, all_visible, self.key_bg(bg), avp)
-            && self.tessellation.resident_tess_atlas.get() == crate::scene::text::sdf_atlas::generation()
+        // The display context this set is built under; the memo's guard names
+        // the one its runs were built under. A set derived for another
+        // viewport's annotation scale is built under another one.
+        let guard_here =
+            tess_memo_guard(None, anno, annotation_scale_handle, all_visible, self.key_bg(bg), avp);
+        let memo_context_here = self.tessellation.resident_tess_guard.get() == guard_here
             && self.tessellation.resident_tess_complex_lt.get() == self.viewport_complex_lt_guard();
+        let memo_ok = !styled
+            && memo_context_here
+            && self.tessellation.resident_tess_atlas.get() == crate::scene::text::sdf_atlas::generation();
         let tessellate = {
             let document = &self.session.document;
             let selection = &empty_sel;
@@ -1575,7 +1586,7 @@ impl Scene {
             let reference_only = self.session.visibility.reference_only.handles();
             let fades = self.display_settings.display_options;
             move |e: &EntityType, block_cache: Option<&cache::block_cache::BlockCache>| {
-                tessellate_entity(
+                crate::scene::tessellate_entity_in(
                     document,
                     selection,
                     avp,
@@ -1586,7 +1597,7 @@ impl Scene {
                     block_cache,
                     None,
                     None,
-                    viewport_lt,
+                    viewport_lt.as_ref(),
                     reference_only,
                     fades,
                 )
@@ -1660,7 +1671,7 @@ impl Scene {
                         }
                         self.tessellation.resident_patch_tessellated
                             .set(self.tessellation.resident_patch_tessellated.get() + 1);
-                        let cache = uses_blocks(entity).then(|| get_block_cache().as_ref());
+                        let cache = entity_uses_block_cache(entity).then(|| get_block_cache().as_ref());
                         if !tessellate(entity, cache).is_empty() {
                             return declined("new-run-not-at-the-tail");
                         }
@@ -1770,7 +1781,7 @@ impl Scene {
             let cache = groups
                 .iter()
                 .flatten()
-                .any(|&(_, entity)| uses_blocks(entity))
+                .any(|&(_, entity)| entity_uses_block_cache(entity))
                 .then(|| get_block_cache().as_ref());
             let tessellate = &tessellate;
             groups
@@ -1804,7 +1815,9 @@ impl Scene {
         let tessellated = memo_updates.len();
         self.tessellation.resident_patch_tessellated
             .set(self.tessellation.resident_patch_tessellated.get() + tessellated as u64);
-        if !styled {
+        // A copy of its own built under another context than the memo's
+        // would be taken back by a build under the memo's.
+        if !styled && (shareable || memo_context_here) {
             let mut memo = self.tessellation.resident_tess_memo.borrow_mut();
             for (h, run) in memo_updates {
                 memo.insert(h, run);
@@ -2305,6 +2318,26 @@ impl Scene {
             backing.set = Arc::downgrade(&arc);
         } else if shareable {
             self.bind_memo_to_set(&arc, &layout.ranges);
+        }
+        if shareable && !memo_context_here {
+            // The memo now holds this set's runs. Its guard named another
+            // context: a build under that one took this set's runs of
+            // annotative objects back as its own, at this viewport's scale.
+            // It names this set's context now, and keeps no run of the old.
+            self.tessellation.resident_tess_memo.borrow_mut().retain(|handle, run| {
+                matches!(run, MemoRun::InSet { .. }) && layout.ranges.contains_key(handle)
+            });
+            self.tessellation.resident_tess_guard.set(guard_here);
+            self.tessellation.resident_tess_guard_parts.set(Some(tess_memo_guard_parts(
+                None,
+                anno,
+                annotation_scale_handle,
+                all_visible,
+                self.key_bg(bg),
+                avp,
+                self.constraint_shading_active(),
+            )));
+            self.tessellation.resident_tess_complex_lt.set(self.viewport_complex_lt_guard());
         }
         let bind_done = t_patch.elapsed();
         let cur_epoch = self.epochs.geometry_epoch;

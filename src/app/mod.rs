@@ -112,11 +112,14 @@ mod drafting_settings_toggle_tests;
 #[cfg(test)]
 mod drafting_settings_units_tests;
 mod drawing_properties;
+mod drawing_views;
 pub(crate) mod filter_dialog;
 mod find_replace;
 pub(crate) use crate::text_match;
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 pub(crate) mod background_jobs;
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) mod deferred_meshes;
 mod geographic_location;
 #[cfg(not(target_arch = "wasm32"))]
 mod sheet_publish;
@@ -380,8 +383,10 @@ pub struct QuadDwellPick {
 pub struct SnapDwell {
     pub last_move_at: iced::time::Instant,
     /// Last expensive discrete-snap preview pass. The crosshair still follows
-    /// every pointer event; this caps large-scene preview snapping to 60 Hz.
+    /// every pointer event; this caps preview snapping to at most 60 Hz.
     pub last_preview_snap_at: iced::time::Instant,
+    /// Slow queries get an adaptive gap, leaving time to draw live feedback.
+    pub preview_snap_interval: std::time::Duration,
     pub point: iced::Point,
     pub tab: usize,
     /// Coalesce pointer moves into one preview rebuild on the next frame.
@@ -396,8 +401,14 @@ pub struct SnapDwell {
 
 impl SnapDwell {
     pub fn discrete_preview_due_at(&self, now: iced::time::Instant) -> bool {
-        now.duration_since(self.last_preview_snap_at)
-            >= std::time::Duration::from_millis(SNAP_PREVIEW_INTERVAL_MS as u64)
+        now.duration_since(self.last_preview_snap_at) >= self.preview_snap_interval
+    }
+
+    pub fn sample_interval(cost: std::time::Duration) -> std::time::Duration {
+        cost.saturating_mul(2).clamp(
+            std::time::Duration::from_millis(SNAP_PREVIEW_INTERVAL_MS as u64),
+            std::time::Duration::from_millis(200),
+        )
     }
 }
 
@@ -1205,6 +1216,7 @@ pub(crate) struct DialogStates {
     surface_dialogs: commands::surfaces::SurfaceDialogs,
     pub(crate) parcel_dialogs: commands::parcels::ParcelDialogs,
     pub(crate) feature_line_dialogs: commands::feature_lines::FeatureLineDialogs,
+    pub(crate) grading_dialogs: commands::grading::GradingDialogs,
     underlay_layers: Option<crate::ui::window::pdf_dialogs::UnderlayLayersState>,
     /// IMPORT and DGNIMPORT windows.
     import_dialogs: crate::ui::window::import_dialogs::ImportDialogs,
@@ -1230,8 +1242,14 @@ pub(crate) struct DialogStates {
     overkill_dialog: Option<crate::ui::window::overkill::State>,
     array_classic: Option<crate::ui::window::array_classic::State>,
     conform_surface_dialog: Option<crate::ui::window::conform_surface::State>,
+    /// The SHRINKWRAP panel.
+    pub(crate) shrink_wrap_dialog: Option<crate::ui::window::shrink_wrap::State>,
     /// The CREATECOMPOSITESURFACE palette.
     pub(crate) composite_surface_dialog: Option<crate::ui::window::composite_surface::State>,
+    /// The SURFACEELEVATIONS panel.
+    pub(crate) surface_elevations_dialog: Option<crate::ui::window::surface_elevations::State>,
+    /// The SURFACEOFFSET panel.
+    pub(crate) surface_offset_dialog: Option<crate::ui::window::surface_offset::State>,
     conform_string_dialog: Option<crate::ui::window::conform_string::State>,
     conform_drainage_dialog: Option<crate::ui::window::conform_drainage::State>,
     mc_export_dialog: Option<crate::ui::window::mc_export::State>,
@@ -1314,9 +1332,24 @@ pub(crate) struct AppWindows {
     /// The panel pressed last, whose fields Tab steps through. A press on
     /// the drawing or typing at the command line ends it.
     pub(crate) keyboard_panel: Option<crate::ui::dock::PanelId>,
-    /// Desktop: the windows of their own (tool dialogs and pallets).
+    /// Desktop: the windows of their own (tool dialogs, pallets, and detached drawings).
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) os_windows: Vec<tool_windows::OsWindow>,
+    /// Document tabs currently detached into their own top-level peer OS windows,
+    /// keyed by stable `DocumentTab.id`.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) detached_tabs: std::collections::HashMap<u64, tool_windows::WindowPlacement>,
+    /// Stable `DocumentTab.id` shown in the main window while `active_tab` is a
+    /// detached document window.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) main_window_tab_id: Option<u64>,
+    /// Highlighted insertion slot in the main window's tab bar while a detached
+    /// tab is dragged back over it.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) tab_bar_drop_hover: Option<Option<usize>>,
+    /// Stable `DocumentTab.id` currently being dragged via Wayland `start_drag`.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) wayland_active_drag_tab: Option<u64>,
     /// Desktop: the window that has the focus, main or of its own.
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) focused_window: Option<window::Id>,
@@ -1373,6 +1406,8 @@ pub(crate) struct DocTabsUi {
     /// The drawing tabs run across the window above the palettes instead
     /// of between them.
     file_tabs_above_docks: bool,
+    /// The drawing tabs run across the window above the ribbon.
+    file_tabs_above_ribbon: bool,
 }
 
 
@@ -1401,12 +1436,23 @@ pub(crate) struct FileJobs {
     /// tab id. It starts when the autosave ends.
     #[cfg(not(target_arch = "wasm32"))]
     saves_after_autosave: std::collections::HashMap<u64, PendingNativeThumbnailSave>,
+    /// Drawings closed while their save was still writing, by stable tab
+    /// id: they close once it ends instead of asking to save (#5320).
+    #[cfg(not(target_arch = "wasm32"))]
+    close_when_saved: std::collections::HashSet<u64>,
+    /// Quit asked for while a save was still writing: it goes on once every
+    /// save has ended (#5320).
+    #[cfg(not(target_arch = "wasm32"))]
+    quit_when_saved: bool,
     /// The number of the newest read of an import window (3D Studio
     /// Import, DGN Import, Import PDF); see `ReadTicket`.
     import_window_read: u64,
     /// In-flight background image reads/decodes (`IMAGEATTACH`, `ATTACH`,
     /// `IMAGEEMBED`, or dropped image), so `script_busy()` waits for them.
     pub(super) pending_image_reads: usize,
+    /// Solids whose meshes are being built after their drawing opened.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) deferred_meshes: Vec<deferred_meshes::DeferredMeshFeed>,
 }
 
 
@@ -1930,6 +1976,8 @@ pub(crate) struct PendingWork {
     // ── Unsaved-changes dialog ────────────────────────────────────────────
     /// Set when the user tries to close a tab or quit while there are unsaved changes.
     pending_close: Option<PendingClose>,
+    /// The choices and progress of the list of drawings shown at quit.
+    pub(super) quit_list: QuitList,
     pending_block_close: Option<(u64, block_editor::BlockEditContinuation, usize)>,
     /// Stable document ids waiting to be closed by "Close All" or
     /// "Close All Other Drawings". Dirty drawings pause this queue at the
@@ -2122,6 +2170,9 @@ pub(crate) struct SnapUi {
 pub(crate) struct PlotUi {
     /// The picture the Plot Preview window shows.
     plot_preview: Option<iced::widget::image::Handle>,
+    /// Raised by the Plot Preview's Fit button: the sheet fits back to the
+    /// window after the user zoomed or panned it.
+    plot_preview_fit: u64,
     /// Pending model-space plot window (x0, y0, x1, y1) in world XY, or None.
     plot_window: Option<(f64, f64, f64, f64)>,
     /// Sheet the Plot dialog opens with when the layout has no page setup;
@@ -2820,6 +2871,22 @@ pub(super) struct PendingPluginEmbedPicture {
 }
 
 
+/// The list of open drawings shown when the application quits
+/// (`crate::ui::window::close_drawings`). Every drawing with changes starts
+/// ticked; Apply saves the ticked ones one after the other and drops the
+/// changes of the rest, then quits.
+#[derive(Debug, Clone, Default)]
+pub(super) struct QuitList {
+    /// Drawings the user unticked: Apply drops their changes.
+    pub(super) unticked: std::collections::HashSet<u64>,
+    /// Apply is running.
+    pub(super) applying: bool,
+    /// The drawing whose save Apply started last.
+    pub(super) current: Option<u64>,
+    /// Drawings whose save did not go through during Apply.
+    pub(super) failed: std::collections::HashSet<u64>,
+}
+
 /// What triggered the "unsaved changes" dialog.
 #[derive(Debug, Clone)]
 pub(super) enum PendingClose {
@@ -3104,6 +3171,7 @@ impl OpenCADStudio {
                 surface_dialogs: Default::default(),
                 parcel_dialogs: Default::default(),
                 feature_line_dialogs: Default::default(),
+                grading_dialogs: Default::default(),
                 underlay_layers: None,
                 import_dialogs: Default::default(),
                 wblock: None,
@@ -3120,6 +3188,9 @@ impl OpenCADStudio {
                 array_classic: None,
                 conform_surface_dialog: None,
                 composite_surface_dialog: None,
+                surface_elevations_dialog: None,
+                shrink_wrap_dialog: None,
+                surface_offset_dialog: None,
                 conform_string_dialog: None,
                 conform_drainage_dialog: None,
                 mc_export_dialog: None,
@@ -3160,6 +3231,14 @@ impl OpenCADStudio {
                 #[cfg(not(target_arch = "wasm32"))]
                 os_windows: Vec::new(),
                 #[cfg(not(target_arch = "wasm32"))]
+                detached_tabs: std::collections::HashMap::new(),
+                #[cfg(not(target_arch = "wasm32"))]
+                main_window_tab_id: None,
+                #[cfg(not(target_arch = "wasm32"))]
+                tab_bar_drop_hover: None,
+                #[cfg(not(target_arch = "wasm32"))]
+                wayland_active_drag_tab: None,
+                #[cfg(not(target_arch = "wasm32"))]
                 focused_window: None,
                 #[cfg(not(target_arch = "wasm32"))]
                 main_window_at: None,
@@ -3185,6 +3264,7 @@ impl OpenCADStudio {
                 doc_tab_layouts: None,
                 doc_tab_hover_gen: 0,
                 file_tabs_above_docks: false,
+                file_tabs_above_ribbon: false,
             },
             file_jobs: Box::new(FileJobs {
                 opening: None,
@@ -3198,8 +3278,14 @@ impl OpenCADStudio {
                 autosave_jobs: std::collections::HashSet::new(),
                 #[cfg(not(target_arch = "wasm32"))]
                 saves_after_autosave: std::collections::HashMap::new(),
+                #[cfg(not(target_arch = "wasm32"))]
+                close_when_saved: std::collections::HashSet::new(),
+                #[cfg(not(target_arch = "wasm32"))]
+                quit_when_saved: false,
                 import_window_read: 0,
                 pending_image_reads: 0,
+                #[cfg(not(target_arch = "wasm32"))]
+                deferred_meshes: Vec::new(),
             }),
             theme: ThemeState {
                 default_bg_color: None,
@@ -3425,6 +3511,7 @@ impl OpenCADStudio {
                 pending_opens: std::collections::VecDeque::new(),
                 pending_startup_script_lines: Vec::new(),
                 pending_close: None,
+                quit_list: QuitList::default(),
                 pending_tab_closes: std::collections::VecDeque::new(),
                 pending_block_close: None,
                 #[cfg(not(target_arch = "wasm32"))]
@@ -3538,6 +3625,7 @@ impl OpenCADStudio {
             },
             plot_ui: Box::new(PlotUi {
                 plot_preview: None,
+                plot_preview_fit: 0,
                 plot_window: None,
                 plot_paper: crate::io::paper_catalog::default_paper().clone(),
                 plot_orientation: crate::io::paper_catalog::Orientation::Landscape,
@@ -4011,7 +4099,8 @@ impl OpenCADStudio {
                         | ocs_plugin_api::dialog::DialogControl::Fields { controls, .. }
                         | ocs_plugin_api::dialog::DialogControl::Tabs {
                             pages: controls, ..
-                        } => {
+                        }
+                        | ocs_plugin_api::dialog::DialogControl::Popup { controls, .. } => {
                             stack.extend(controls.iter());
                         }
                         _ => {}
@@ -4214,10 +4303,23 @@ impl OpenCADStudio {
             .and_then(|t| t.active_cmd.as_mut())
         {
             let res = cmd.dialog_command_mut().map_or(crate::command::CmdResult::Cancel, |c| c.on_dialog_response(response));
+            // The command hears the answer in its step: only after that step
+            // does it say whether a dialog is still open (#5214).
+            #[cfg(not(target_arch = "wasm32"))]
+            let res = if matches!(res, crate::command::CmdResult::PluginStep) {
+                self.run_plugin_step(tab_idx)
+            } else {
+                res
+            };
+            let Some(cmd) = self.tabs.get_mut(tab_idx).and_then(|t| t.active_cmd.as_mut()) else {
+                return self.apply_cmd_result(res);
+            };
             let next = if matches!(
                 res,
                 crate::command::CmdResult::Edit(DocumentEdit::CommitAndExit(_))
                     | crate::command::CmdResult::Edit(DocumentEdit::CommitEntitiesAndExit(_))
+                    | crate::command::CmdResult::Done
+                    | crate::command::CmdResult::Script(_)
                     | crate::command::CmdResult::Cancel
             ) {
                 None
@@ -4257,10 +4359,21 @@ impl OpenCADStudio {
             .and_then(|t| t.active_cmd.as_mut())
         {
             let res = cmd.dialog_command_mut().map_or(crate::command::CmdResult::Cancel, |c| c.on_dialog_response(ocs_plugin_api::dialog::DialogResponse::Cancelled));
+            #[cfg(not(target_arch = "wasm32"))]
+            let res = if matches!(res, crate::command::CmdResult::PluginStep) {
+                self.run_plugin_step(tab_idx)
+            } else {
+                res
+            };
+            let Some(cmd) = self.tabs.get_mut(tab_idx).and_then(|t| t.active_cmd.as_mut()) else {
+                return self.apply_cmd_result(res);
+            };
             let next = if matches!(
                 res,
                 crate::command::CmdResult::Edit(DocumentEdit::CommitAndExit(_))
                     | crate::command::CmdResult::Edit(DocumentEdit::CommitEntitiesAndExit(_))
+                    | crate::command::CmdResult::Done
+                    | crate::command::CmdResult::Script(_)
                     | crate::command::CmdResult::Cancel
             ) {
                 None

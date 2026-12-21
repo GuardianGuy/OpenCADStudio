@@ -54,6 +54,7 @@ pub mod section_cull;
 pub mod sub_select;
 pub mod composite_surface;
 pub mod surface_intersect;
+pub mod grading;
 pub mod surface_tie;
 pub mod text;
 pub mod view;
@@ -62,6 +63,10 @@ pub mod view;
 // blocks and/or free functions). Pure text-move from the original mod.rs.
 #[cfg(test)]
 mod annotation_visibility_tests;
+#[cfg(test)]
+mod deferred_meshes_tests;
+#[cfg(test)]
+mod annotative_memo_tests;
 #[cfg(test)]
 mod dimension_text_grip_tests;
 #[cfg(test)]
@@ -174,9 +179,19 @@ mod base_walk_tests;
 #[cfg(test)]
 mod shared_overlay_tests;
 #[cfg(test)]
+mod plot_style_base_tests;
+#[cfg(test)]
 mod frozen_view_text_tests;
 #[cfg(test)]
 mod frozen_fill_tests;
+#[cfg(test)]
+mod locked_fill_fade_tests;
+#[cfg(test)]
+mod locked_text_fade_tests;
+#[cfg(test)]
+mod plot_style_fade_tests;
+#[cfg(test)]
+mod locked_nested_fade_tests;
 #[cfg(test)]
 mod frozen_view_placements_tests;
 #[cfg(test)]
@@ -196,7 +211,10 @@ mod viewport_depth_tests;
 pub mod viewport_dimension_pick;
 #[cfg(test)]
 mod viewport_freeze_block_member_tests;
+#[cfg(test)]
+mod off_layer_reference_tests;
 pub mod viewport_ref;
+pub mod viewport_walk;
 #[cfg(test)]
 mod viewport_underlay_tests;
 pub use selection::pe_url_of;
@@ -222,6 +240,19 @@ pub use convert::tess::{
     entity_world_aabb_f64, is_unindexable_entity, tessellate_entity_dim_text,
 };
 
+/// Solids and surfaces may also contain block references in visible history.
+fn entity_uses_block_cache(entity: &EntityType) -> bool {
+    matches!(
+        entity,
+        EntityType::Insert(_)
+            | EntityType::Dimension(_)
+            | EntityType::MultiLeader(_)
+            | EntityType::Table(_)
+            | EntityType::Solid3D(_)
+            | EntityType::Surface(_)
+    )
+}
+
 /// Keep construction-history curves in the same per-entity tessellation memo
 /// as their parent, so navigation never rebuilds them on every frame.
 ///
@@ -241,6 +272,41 @@ pub fn tessellate_entity(
     view_aabb: Option<[f32; 4]>,
     world_per_pixel: Option<f32>,
     viewport_lt: Option<f32>,
+    reference_only: &HashSet<Handle>,
+    display_options: cache::block_cache::DisplayOptions,
+) -> Vec<WireModel> {
+    tessellate_entity_in(
+        document,
+        selected,
+        active_viewport,
+        bg_color,
+        anno_scale,
+        annotation_scale_handle,
+        entity,
+        block_cache,
+        view_aabb,
+        world_per_pixel,
+        viewport_lt.map(viewport_walk::ViewportLt::plain).as_ref(),
+        reference_only,
+        display_options,
+    )
+}
+
+/// [`tessellate_entity`] for content shown in a paper viewport, with how its
+/// complex linetypes are walked there.
+#[allow(clippy::too_many_arguments)]
+pub fn tessellate_entity_in(
+    document: &Document,
+    selected: &HashSet<Handle>,
+    active_viewport: Option<Handle>,
+    bg_color: [f32; 4],
+    anno_scale: f32,
+    annotation_scale_handle: Option<Handle>,
+    entity: &EntityType,
+    block_cache: Option<&cache::block_cache::BlockCache>,
+    view_aabb: Option<[f32; 4]>,
+    world_per_pixel: Option<f32>,
+    viewport_lt: Option<&viewport_walk::ViewportLt>,
     reference_only: &HashSet<Handle>,
     display_options: cache::block_cache::DisplayOptions,
 ) -> Vec<WireModel> {
@@ -1622,6 +1688,18 @@ type OverlayBase = (
     Arc<Vec<(Handle, ChangeKind)>>,
 );
 
+/// Geometry and lookup tables for the live journal overlay. The ranges retain
+/// each source entity's tessellation across subsequent geometry epochs.
+struct InteractionOverlayIndex {
+    epoch: u64,
+    base_epoch: u64,
+    space: u64,
+    wires: Arc<Vec<WireModel>>,
+    index: Arc<crate::scene::pick::interaction_index::InteractionIndex>,
+    ranges: HashMap<Handle, std::ops::Range<usize>>,
+    slots: HashMap<(u64, u32), u32>,
+}
+
 /// A zero-copy overlay gather: shared wire runs plus the base and changed
 /// slot maps remapping `(handle, ordinal)` keys onto run slots.
 type OverlayGather = (
@@ -2276,6 +2354,25 @@ pub fn wire_gpu_patch_enabled() -> bool {
     true
 }
 
+/// Whether a view keeps its frame when only navigation starts or stops
+/// (`OCS_NAV_KEEP_FRAME`). On by default; `0` (or off / false / no) draws the
+/// views again on both, as before, for comparisons.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn nav_keeps_frame() -> bool {
+    use std::sync::OnceLock;
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        !matches!(
+            std::env::var("OCS_NAV_KEEP_FRAME").ok().as_deref(),
+            Some("0") | Some("off") | Some("false") | Some("no")
+        )
+    })
+}
+#[cfg(target_arch = "wasm32")]
+pub fn nav_keeps_frame() -> bool {
+    true
+}
+
 /// Pre-built entity caches returned by [`build_derived_caches`].
 /// Produced in the file-load background task so the UI thread only assigns.
 #[derive(Debug, Clone)]
@@ -2289,6 +2386,9 @@ pub struct DerivedCaches {
     pub meshes: HashMap<Handle, MeshLodSet>,
     /// Block-definition solid meshes, block-local frame (instanced per INSERT). (#123)
     pub block_meshes: HashMap<Handle, MeshLodSet>,
+    /// Solids the open did not mesh, largest first: built off the UI thread
+    /// after the drawing shows ([`build_deferred_mesh`]).
+    pub deferred_meshes: Vec<Handle>,
     /// Non-graphical DWG object relationships and Drawing-property rows.
     /// Prepared during file open so entity selection/deselection never scans
     /// the complete object store on the UI thread.
@@ -2310,7 +2410,7 @@ pub struct DerivedCaches {
 /// Intended to run on a background thread during file load.
 #[cfg(target_arch = "wasm32")]
 pub fn build_derived_caches(doc: &Document) -> DerivedCaches {
-    build_derived_caches_impl(doc, None, None)
+    build_derived_caches_impl(doc, None, None, false)
 }
 
 /// Build open-time caches while reporting monotonic progress in 0..=10000.
@@ -2323,13 +2423,296 @@ pub fn build_derived_caches_with_progress(
     progress: &(dyn Fn(u16) + Sync),
     material_base_dir: Option<&std::path::Path>,
 ) -> DerivedCaches {
-    build_derived_caches_impl(doc, Some(progress), material_base_dir)
+    build_derived_caches_impl(doc, Some(progress), material_base_dir, false)
+}
+
+/// [`build_derived_caches_with_progress`] for an open that shows the drawing
+/// before its heavy solids are meshed: those are listed in
+/// [`DerivedCaches::deferred_meshes`] for [`build_deferred_mesh`] instead.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn build_derived_caches_deferring_solids(
+    doc: &Document,
+    progress: &(dyn Fn(u16) + Sync),
+    material_base_dir: Option<&std::path::Path>,
+) -> DerivedCaches {
+    build_derived_caches_impl(doc, Some(progress), material_base_dir, true)
+}
+
+/// A solid's ACIS data, for the solids the open may leave to a background job.
+fn deferrable_acis(e: &EntityType) -> Option<&document::entities::AcisData> {
+    match e {
+        EntityType::Solid3D(solid) => Some(&solid.acis_data),
+        EntityType::Body(body) => Some(&body.acis_data),
+        EntityType::Surface(surface) => Some(&surface.acis_data),
+        _ => None,
+    }
+}
+
+fn acis_bytes(acis: &document::entities::AcisData) -> usize {
+    acis.sat_data.len() + acis.sab_data.len()
+}
+
+/// A solid of more ACIS data than this is meshed after the drawing shows.
+const OPEN_INLINE_SOLID_BYTES: usize = 64 * 1024;
+/// The open meshes small solids itself up to this much ACIS data in all; the
+/// rest follow off the UI thread. A drawing of a few small solids opens whole.
+const OPEN_INLINE_SOLID_BUDGET: usize = 2 * 1024 * 1024;
+
+/// Split the solids to mesh into those the open builds and those left to a
+/// background job: the smallest are kept while they fit the budget. Both lists
+/// come back largest first, so the slowest bodies start first and do not end a
+/// parallel build alone.
+fn split_open_meshes(doc: &Document, handles: Vec<Handle>, defer: bool) -> (Vec<Handle>, Vec<Handle>) {
+    let sized: Vec<(Handle, Option<usize>)> = handles
+        .into_iter()
+        .map(|handle| {
+            let acis = doc.get_entity(handle).and_then(deferrable_acis);
+            (handle, acis.map(acis_bytes))
+        })
+        .collect();
+    if !defer {
+        return split_by_size(sized, usize::MAX, usize::MAX);
+    }
+    split_by_size(sized, OPEN_INLINE_SOLID_BYTES, OPEN_INLINE_SOLID_BUDGET)
+}
+
+/// [`split_open_meshes`] on the sizes: `None` is no ACIS solid, always built
+/// at once; the smallest solids are kept while each is at most `each` bytes
+/// and they total at most `budget`.
+fn split_by_size(
+    mut sized: Vec<(Handle, Option<usize>)>,
+    each: usize,
+    budget: usize,
+) -> (Vec<Handle>, Vec<Handle>) {
+    sized.sort_by_key(|&(_, bytes)| bytes.unwrap_or(0));
+    let (mut inline, mut deferred) = (Vec::new(), Vec::new());
+    let mut spent = 0usize;
+    for (handle, bytes) in sized {
+        match bytes {
+            None => inline.push(handle),
+            Some(bytes) if bytes <= each && spent.saturating_add(bytes) <= budget => {
+                spent += bytes;
+                inline.push(handle);
+            }
+            Some(_) => deferred.push(handle),
+        }
+    }
+    inline.reverse();
+    deferred.reverse();
+    (inline, deferred)
+}
+
+/// One solid the open left to a background job, read off the scene so the job
+/// needs no document.
+pub struct DeferredMeshJob {
+    pub handle: Handle,
+    pub entity: EntityType,
+    pub color: [f32; 4],
+    pub key: u64,
+}
+
+/// The display settings a solid's mesh is built at.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MeshBuildSettings {
+    pub facet_res: f64,
+    pub chordal_deflection: Option<f64>,
+    pub isolines: usize,
+    pub edge_smooth: f32,
+}
+
+/// A deferred solid's mesh, as the background job built it.
+pub struct DeferredMesh {
+    pub handle: Handle,
+    pub key: u64,
+    pub settings: MeshBuildSettings,
+    pub mesh: Option<MeshLodSet>,
+}
+
+/// Build one deferred solid's mesh, off the UI thread. Only the kernel's
+/// tessellation runs here; materials and the render frame are applied when the
+/// scene installs it ([`Scene::install_deferred_meshes`]).
+pub fn build_deferred_mesh(job: &DeferredMeshJob, settings: MeshBuildSettings) -> DeferredMesh {
+    let mesh = crate::scene::convert::solid3d_tess::tessellate_volume(
+        &job.entity,
+        job.color,
+        settings.facet_res,
+        settings.chordal_deflection,
+        settings.isolines,
+        settings.edge_smooth,
+    );
+    DeferredMesh {
+        handle: job.handle,
+        key: job.key,
+        settings,
+        mesh,
+    }
+}
+
+impl Scene {
+    /// The settings solids are meshed at now.
+    pub fn mesh_build_settings(&self) -> MeshBuildSettings {
+        let header = &self.session.document.header;
+        let facet_res = header.facet_resolution;
+        MeshBuildSettings {
+            facet_res,
+            chordal_deflection: crate::entities::solid3d::display_deflection(header, facet_res),
+            isolines: crate::entities::solid3d::clamp_header_isolines(header.isolines),
+            edge_smooth: self.display_settings.edge_smooth,
+        }
+    }
+
+    /// Whether solids are still being meshed off the UI thread.
+    pub fn has_pending_meshes(&self) -> bool {
+        !self.models.pending_meshes.is_empty()
+    }
+
+    /// Mark the solids the open left unmeshed and read them for the background
+    /// job, largest first.
+    pub fn take_deferred_mesh_jobs(&mut self, handles: &[Handle]) -> Vec<DeferredMeshJob> {
+        let mut jobs = Vec::with_capacity(handles.len());
+        for &handle in handles {
+            let Some(entity) = self.session.document.get_entity(handle) else {
+                continue;
+            };
+            let Some(acis) = deferrable_acis(entity) else {
+                continue;
+            };
+            let key = crate::entities::solid3d::acis_data_key(acis);
+            let color = self.render_style(entity).0;
+            jobs.push(DeferredMeshJob {
+                handle,
+                entity: entity.clone(),
+                color,
+                key,
+            });
+            self.models.pending_meshes.insert(handle);
+        }
+        jobs
+    }
+
+    /// Mesh every solid still waiting, here and now, largest first: for what
+    /// reads every solid (a plot, an export, a script). A body the background
+    /// job is lifting is waited for, not lifted again. Returns how many meshes
+    /// went in.
+    pub fn finish_pending_meshes(&mut self) -> usize {
+        if self.models.pending_meshes.is_empty() {
+            return 0;
+        }
+        let mut handles: Vec<Handle> = self.models.pending_meshes.iter().copied().collect();
+        handles.sort_by_key(|&handle| {
+            std::cmp::Reverse(
+                self.session
+                    .document
+                    .get_entity(handle)
+                    .and_then(deferrable_acis)
+                    .map_or(0, acis_bytes),
+            )
+        });
+        let jobs = self.take_deferred_mesh_jobs(&handles);
+        let settings = self.mesh_build_settings();
+        use crate::par::prelude::*;
+        let built: Vec<DeferredMesh> = jobs
+            .par_iter()
+            .with_max_len(1)
+            .map(|job| build_deferred_mesh(job, settings))
+            .collect();
+        let installed = self.install_deferred_meshes(built);
+        // What is left names no solid any more.
+        self.models.pending_meshes.clear();
+        installed
+    }
+
+    /// Install meshes the background job built. A solid edited, erased or
+    /// meshed again since is skipped; one built at settings changed since is
+    /// meshed again here (its lift is kept, so only the tessellation repeats).
+    /// Returns how many meshes went in.
+    pub fn install_deferred_meshes(&mut self, built: Vec<DeferredMesh>) -> usize {
+        if built.is_empty() {
+            return 0;
+        }
+        let layout_blocks: std::collections::HashSet<Handle> = self
+            .session
+            .document
+            .objects
+            .values()
+            .filter_map(|o| match o {
+                document::objects::ObjectType::Layout(l) if !l.block_record.is_null() => {
+                    Some(l.block_record)
+                }
+                _ => None,
+            })
+            .collect();
+        let now = self.mesh_build_settings();
+        let base_dir = self.models.material_base_dir.clone();
+        let mut installed = 0usize;
+        for item in built {
+            if !self.models.pending_meshes.remove(&item.handle) {
+                continue;
+            }
+            let Some(entity) = self.session.document.get_entity(item.handle) else {
+                continue;
+            };
+            let Some(acis) = deferrable_acis(entity) else {
+                continue;
+            };
+            if crate::entities::solid3d::acis_data_key(acis) != item.key {
+                continue;
+            }
+            let color = self.render_style(entity).0;
+            let mesh = if item.settings == now {
+                item.mesh
+            } else {
+                crate::scene::convert::solid3d_tess::tessellate_volume(
+                    entity,
+                    color,
+                    now.facet_res,
+                    now.chordal_deflection,
+                    now.isolines,
+                    now.edge_smooth,
+                )
+            };
+            let Some(mut mesh) = mesh else {
+                continue;
+            };
+            let ([x0, y0, x1, y1], [z0, z1]) = (mesh.world_aabb, mesh.z_aabb);
+            crate::entities::bounds::remember_acis_box(
+                acis,
+                [x0 as f64, y0 as f64, z0 as f64],
+                [x1 as f64, y1 as f64, z1 as f64],
+            );
+            let doc = &self.session.document;
+            let material = crate::scene::model::material_model::resolve_material_with_base(
+                doc,
+                entity,
+                color,
+                None,
+                base_dir.as_deref(),
+            );
+            material.apply_to_with_face_overrides(&mut mesh, doc, base_dir.as_deref());
+            crate::scene::model::visual_style_model::apply_mesh_visual_style(&mut mesh, doc, entity);
+            if layout_blocks.contains(&entity.common().owner_handle) {
+                self.models.meshes.insert(item.handle, offset_mesh_lod_set(mesh));
+            } else {
+                mesh.prepare_instance_source(item.handle);
+                self.models.block_meshes.insert(item.handle, mesh);
+            }
+            installed += 1;
+        }
+        if installed > 0 {
+            // The boxes moved from the vertices to the meshes: extents and
+            // picking read them again.
+            *self.caches.entity_index_cache.borrow_mut() = None;
+            self.bump_geometry();
+        }
+        installed
+    }
 }
 
 pub fn build_derived_caches_impl(
     doc: &Document,
     progress: Option<&(dyn Fn(u16) + Sync)>,
     material_base_dir: Option<&std::path::Path>,
+    defer_heavy_solids: bool,
 ) -> DerivedCaches {
     // A new drawing must not inherit the previous one's resolved images — drop
     // the memoised set so each reference re-reads / re-fetches once here (and
@@ -2445,6 +2828,12 @@ pub fn build_derived_caches_impl(
         progress(4000);
     }
     let (local_center, local_extent_max) = cluster_extent_from_centers(centers, &doc.header);
+    let (mesh_handles, deferred_meshes) = split_open_meshes(doc, mesh_handles, defer_heavy_solids);
+    for &handle in &deferred_meshes {
+        if let Some(acis) = doc.get_entity(handle).and_then(deferrable_acis) {
+            crate::entities::bounds::defer_acis_box(acis);
+        }
+    }
 
     // Default bg adaptation target at load: the model background (paper
     // bg is only relevant after the user enters a paper layout, and
@@ -2542,8 +2931,10 @@ pub fn build_derived_caches_impl(
             _ => None,
         })
         .collect();
+    // Largest first, one solid per task: the slowest bodies start at once.
     let built: Vec<(Handle, MeshLodSet, bool)> = mesh_handles
         .par_iter()
+        .with_max_len(1)
         .filter_map(|&handle| {
             let e = doc.get_entity(handle)?;
             let (raw, ..) = view::render::render_style_for(doc, e);
@@ -2567,6 +2958,21 @@ pub fn build_derived_caches_impl(
                 crate::entities::mesh::DEFAULT_EDGE_SMOOTH,
             )
             .map(|mut mesh| {
+                // The mesh's box is the solid's extents: kept, the extents and the
+                // entity index need no B-rep read of their own.
+                let acis = match e {
+                    EntityType::Solid3D(solid) => Some(&solid.acis_data),
+                    EntityType::Surface(surface) => Some(&surface.acis_data),
+                    _ => None,
+                };
+                if let Some(acis) = acis {
+                    let ([x0, y0, x1, y1], [z0, z1]) = (mesh.world_aabb, mesh.z_aabb);
+                    crate::entities::bounds::remember_acis_box(
+                        acis,
+                        [x0 as f64, y0 as f64, z0 as f64],
+                        [x1 as f64, y1 as f64, z1 as f64],
+                    );
+                }
                 material.apply_to_with_face_overrides(&mut mesh, doc, material_base_dir);
                 crate::scene::model::visual_style_model::apply_mesh_visual_style(&mut mesh, doc, e);
                 let mesh = if top_level {
@@ -2607,6 +3013,7 @@ pub fn build_derived_caches_impl(
         images,
         meshes,
         block_meshes,
+        deferred_meshes,
         object_data,
         xrefs: Vec::new(),
         prepared_geometry: None,
@@ -3750,9 +4157,9 @@ pub struct Tessellation {
     /// Set while `resident_wires_for` assembles a set that will become the
     /// memo's backing; new runs then go straight into it (`Pending`).
     building_resident_set: std::cell::Cell<bool>,
-    /// The factor on complex linetypes in the viewport whose resident set is
+    /// How complex linetypes are walked in the viewport whose resident set is
     /// being read or built. `None` outside one, or where nothing depends on it.
-    viewport_complex_lt: std::cell::Cell<Option<f32>>,
+    viewport_complex_lt: std::cell::Cell<Option<viewport_walk::ViewportLt>>,
     /// Set while the scale-free base set is read or built
     /// ([`Scene::model_base_wires`]): the objects the annotation scale
     /// reaches, left out of it (each view draws them from its own overlay).
@@ -3768,9 +4175,12 @@ pub struct Tessellation {
     /// The faded objects of the previous and the current base, which a base
     /// derived across a lock change re-gates.
     base_fade_handles: RefCell<(Arc<HashSet<Handle>>, Arc<HashSet<Handle>>)>,
-    /// The factor each viewport's complex linetypes are baked at. It stays put
+    /// What each viewport's complex linetypes are baked at. It stays put
     /// while the view moves, so a wheel tick doesn't rebuild the resident set.
-    viewport_complex_lt_baked: RefCell<HashMap<Handle, f32>>,
+    viewport_complex_lt_baked: RefCell<HashMap<Handle, viewport_walk::ViewportLtBake>>,
+    /// Set while a plot reads a viewport's set: its complex linetypes are
+    /// walked at the current scale, with no pixel to leave a pattern under.
+    complex_lt_plot: std::cell::Cell<bool>,
     /// Annotation, background and viewport signature.
     resident_tess_guard: std::cell::Cell<u64>,
     /// The draw-depth generation both memos were filled under: see
@@ -3870,6 +4280,7 @@ impl Tessellation {
             base_family_sig: std::cell::Cell::new(0),
             base_fade_handles: RefCell::new(Default::default()),
             viewport_complex_lt_baked: RefCell::new(HashMap::default()),
+            complex_lt_plot: std::cell::Cell::new(false),
             resident_tess_guard: std::cell::Cell::new(0),
             memo_depth_generation: std::cell::Cell::new(0),
             resident_tess_guard_parts: std::cell::Cell::new(None),
@@ -3988,11 +4399,16 @@ pub struct EntityModels {
     pub solid_models: HashMap<Handle, ocs_solid::model::Brep>,
     /// GPU render data for raster images (RasterImage entities), keyed by handle.
     pub images: HashMap<Handle, ImageModel>,
+    /// Solids whose meshes the open left to a background job: a mesh rebuild
+    /// skips them, and the job's meshes are installed with
+    /// [`Scene::install_deferred_meshes`].
+    pub pending_meshes: std::collections::HashSet<Handle>,
 }
 
 impl EntityModels {
     fn new() -> Self {
         Self {
+            pending_meshes: Default::default(),
             hatches: HashMap::default(),
             meshes: HashMap::default(),
             material_base_dir: None,
@@ -4289,6 +4705,9 @@ pub struct ViewState {
     /// scene-render cache). See [`Scene::navigating_lod`].
     nav_last_gen: std::cell::Cell<u64>,
     nav_changed_at: std::cell::Cell<Option<iced::time::Instant>>,
+    /// The geometry epoch last seen and when it changed: see
+    /// [`Scene::geometry_settling`].
+    geometry_seen: std::cell::Cell<(u64, Option<iced::time::Instant>)>,
     /// Latest pan / zoom / rotate event waiting for the renderer. Present only
     /// while PERF tracing is enabled; consumed by the active shader primitive.
     nav_perf_pending: std::cell::Cell<Option<NavPerfSample>>,
@@ -4336,6 +4755,7 @@ impl ViewState {
             viewcube_opacity: std::cell::Cell::new(0.5),
             nav_last_gen: std::cell::Cell::new(0),
             nav_changed_at: std::cell::Cell::new(None),
+            geometry_seen: std::cell::Cell::new((0, None)),
             nav_perf_pending: std::cell::Cell::new(None),
             fit_cover: std::cell::Cell::new(None),
         }
@@ -4459,15 +4879,7 @@ pub struct RenderCaches {
     /// Index of only the live handles changed since the immutable interaction
     /// base. Reused across pointer events so a large unchanged block is never
     /// re-indexed merely because one top-level entity was added or removed.
-    interaction_overlay_index_cache: RefCell<
-        Option<(
-            u64,
-            u64,
-            u64,
-            Arc<Vec<WireModel>>,
-            Arc<crate::scene::pick::interaction_index::InteractionIndex>,
-        )>,
-    >,
+    interaction_overlay_index_cache: RefCell<Option<Arc<InteractionOverlayIndex>>>,
     /// Auxiliary broad phase for hatch-only objects, by interaction space
     /// (`interaction_fill_space_key`), newest last: an entered viewport keeps
     /// its own beside the model's.
@@ -4961,13 +5373,10 @@ fn keep_section_positive(
     match ocs_solid::model::slice(body, plane.origin, normal) {
         Ok(Some((_, front))) => Ok(Some(front)),
         Ok(None) => {
-            let bounds = ocs_solid::model::aabb(body).ok_or(())?;
-            let centre = [
-                (bounds.min[0] + bounds.max[0]) * 0.5,
-                (bounds.min[1] + bounds.max[1]) * 0.5,
-                (bounds.min[2] + bounds.max[2]) * 0.5,
-            ];
-            Ok((plane.distance_to(centre).ok_or(())? >= 0.0).then(|| body.clone()))
+            // The plane misses the body, which lies on the side of its centroid (the middle of
+            // its box can lie on the other side of a slanting plane).
+            let centroid = ocs_solid::model::mass_properties(body).map_err(|_| ())?.centroid;
+            Ok((plane.distance_to(centroid).ok_or(())? >= 0.0).then(|| body.clone()))
         }
         Err(_) => Err(()),
     }
@@ -7662,7 +8071,7 @@ type TessellationContext = (
     [f32; 4],
     f32,
     Option<Handle>,
-    Arc<cache::block_cache::BlockCache>,
+    std::cell::OnceCell<Arc<cache::block_cache::BlockCache>>,
     bool,
 );
 
@@ -7786,6 +8195,59 @@ impl Scene {
         &self,
         render_mode_override: Option<document::entities::ViewportRenderMode>,
     ) -> (Vec<WireModel>, Vec<WireModel>) {
+        self.plot_wire_groups_skipping(render_mode_override, &[])
+    }
+
+    /// The viewports of the current paper layout that plot shaded as they
+    /// display, with their paper rectangle `[min_x, min_y, max_x, max_y]`. A
+    /// plot draws these as a raster at the layout's shade-plot resolution, the
+    /// way the reference application does, instead of as vector triangles.
+    pub fn shaded_plot_viewports(
+        &self,
+        render_mode_override: Option<document::entities::ViewportRenderMode>,
+    ) -> Vec<(Handle, [f64; 4])> {
+        if self.session.current_layout == "Model" {
+            return Vec::new();
+        }
+        let paper_block = self.current_layout_block_handle();
+        let (_, _, viewport_handles) = self.paper_viewport_handles();
+        let mut out = Vec::new();
+        for handle in viewport_handles.iter().copied() {
+            let Some(EntityType::Viewport(viewport)) = self.session.document.get_entity(handle) else {
+                continue;
+            };
+            if viewport.common.owner_handle != paper_block || !viewport.is_on() {
+                continue;
+            }
+            let mode = render_mode_override.unwrap_or(match viewport.shade_plot_mode {
+                1 => document::entities::ViewportRenderMode::Wireframe2D,
+                2 => document::entities::ViewportRenderMode::HiddenLine,
+                3 => document::entities::ViewportRenderMode::GouraudShaded,
+                _ => viewport.render_mode,
+            });
+            // The raster is the viewport as the screen draws it, so only a
+            // viewport plotting in its own displayed mode can use it.
+            let flags = view::render::render_mode_flags(mode);
+            if mode != viewport.render_mode || !flags.mesh_fill || flags.hidden_line {
+                continue;
+            }
+            let (half_w, half_h) = (viewport.width * 0.5, viewport.height * 0.5);
+            if !(half_w > 0.0 && half_h > 0.0) {
+                continue;
+            }
+            let (cx, cy) = (viewport.center.x, viewport.center.y);
+            out.push((handle, [cx - half_w, cy - half_h, cx + half_w, cy + half_h]));
+        }
+        out
+    }
+
+    /// [`Self::plot_wire_groups`] without the model content of the viewports
+    /// in `skip`, which a plot draws as rasters.
+    pub fn plot_wire_groups_skipping(
+        &self,
+        render_mode_override: Option<document::entities::ViewportRenderMode>,
+        skip: &[Handle],
+    ) -> (Vec<WireModel>, Vec<WireModel>) {
         let _constraint_display = self.suppress_constraint_shading();
         let apply_mode = |wires: &mut Vec<WireModel>, mode| {
             let flags = view::render::render_mode_flags(mode);
@@ -7830,7 +8292,7 @@ impl Scene {
             let Some(EntityType::Viewport(viewport)) = self.session.document.get_entity(handle) else {
                 continue;
             };
-            if viewport.common.owner_handle != paper_block || !viewport.is_on() {
+            if viewport.common.owner_handle != paper_block || !viewport.is_on() || skip.contains(&handle) {
                 continue;
             }
             // The viewport's shade plot: 1 wireframe, 2 hidden, 3 rendered;
@@ -10073,6 +10535,17 @@ impl Scene {
     }
 
     /// True when `layer` is turned off or frozen — entities on it never render.
+    /// Whether `entity`'s own layer is turned off. A block reference there
+    /// still draws its members on layers that are on, but it is not selected,
+    /// nor kept selected, as nothing on an off layer is.
+    pub(crate) fn on_layer_turned_off(&self, entity: &EntityType) -> bool {
+        self.session
+            .document
+            .layers
+            .get(&entity.common().layer)
+            .is_some_and(|layer| layer.flags.off)
+    }
+
     /// Also true when the current space's LAYWALK set omits it: every hatch /
     /// fill / mesh consumer funnels through here, so the walk hides them too.
     fn layer_hidden(&self, layer: &str) -> bool {
@@ -10269,7 +10742,20 @@ impl Scene {
             return arc;
         }
         let spec = ViewSpec { all_visible, ..self.view_spec(target_block, None, scale, Some(frozen), Some(viewport)) };
-        let arc = Arc::new(self.synced_hatch_models(&spec, tint_selected));
+        let built = self.synced_hatch_models(&spec, tint_selected);
+        // A viewport whose scale, frozen layers and overrides change none of
+        // its fills draws the very set another viewport keeps: that set is
+        // shared, so its buffers are uploaded once for the sheet (each
+        // viewport at another scale kept and uploaded a copy of its own).
+        let shared = self.caches.frozen_hatch_cache.borrow().iter().find_map(|(other, (epoch, other_sel, fills))| {
+            (other.0 == target_block
+                && other.1 == self.session.current_layout
+                && *other_sel == sel
+                && *epoch == self.epochs.geometry_epoch
+                && same_fills(fills, &built))
+            .then(|| Arc::clone(fills))
+        });
+        let arc = shared.unwrap_or_else(|| Arc::new(built));
         self.caches.frozen_hatch_cache
             .borrow_mut()
             .insert(key, (self.epochs.geometry_epoch, sel, Arc::clone(&arc)));
@@ -10314,13 +10800,23 @@ impl Scene {
                 return arc;
             }
         }
-        let arc = Arc::new(self.wipeout_models(
+        let built = self.wipeout_models(
             target_block,
             Some(frozen),
             scale,
             all_visible,
             (!viewport.is_null()).then_some(viewport),
-        ));
+        );
+        // As for the fills: a viewport whose wipeouts are another's draws
+        // that set, so the sheet uploads it once.
+        let shared = self.caches.frozen_wipeout_cache.borrow().iter().find_map(|(other, (epoch, wipeouts))| {
+            (other.0 == target_block
+                && other.1 == self.session.current_layout
+                && *epoch == self.epochs.geometry_epoch
+                && same_fills(wipeouts, &built))
+            .then(|| Arc::clone(wipeouts))
+        });
+        let arc = shared.unwrap_or_else(|| Arc::new(built));
         self.caches.frozen_wipeout_cache
             .borrow_mut()
             .insert(key, (self.epochs.geometry_epoch, Arc::clone(&arc)));
@@ -11717,6 +12213,7 @@ impl Scene {
         {
             *self.caches.interaction_base_index_cache.borrow_mut() =
                 Some((epoch, self.interaction_space_key(), index));
+            self.caches.interaction_overlay_index_cache.borrow_mut().take();
         }
     }
 
@@ -11730,7 +12227,14 @@ impl Scene {
         let key = (self.epochs.geometry_epoch, Arc::as_ptr(wires) as usize);
         if !self.interaction_source_is_resident(wires, screen_height_px.max(1.0))
             || !self.interaction_index_worthwhile(wires)
-            || (!self.is_bounded_model_source(wires) && self.interaction_overlay_base().is_some())
+            || (!self.is_bounded_model_source(wires)
+                && self.interaction_overlay_base().is_some_and(|(base_epoch, _, changes)| {
+                    changes.len() < Self::INTERACTION_OVERLAY_REFRESH_HANDLES
+                        && self.tessellation.geometry_deltas.borrow().iter().rev()
+                            .take_while(|delta| delta.epoch > base_epoch)
+                            .take(Self::INTERACTION_OVERLAY_REFRESH_HANDLES).count()
+                            < Self::INTERACTION_OVERLAY_REFRESH_HANDLES
+                }))
         {
             return None;
         }
@@ -11765,8 +12269,8 @@ impl Scene {
         self.install_prepared_interaction_index_for_space(epoch, source, wires, index, None)
     }
 
-    /// Preserve an older index only when consecutive layer hides can use it
-    /// as the immutable base for the same model interaction space.
+    /// A background snapshot may still become the base for the same model
+    /// space when every intervening edit can be replayed by the overlay.
     pub fn install_prepared_interaction_index_for_space(
         &self,
         epoch: u64,
@@ -11779,17 +12283,18 @@ impl Scene {
             self.tessellation.interaction_index_pending_key.set(None);
         }
         if epoch < self.epochs.geometry_epoch {
-            // A quick first LAYOFF click may land while the snapshot is
-            // being indexed. If only direct layers were hidden, this index's
-            // handle/ordinal keys still describe every visible entity.
+            // Interactive edits can continue while the index is built. The
+            // journal tombstones and replaces any keys touched since this snapshot.
             if let Some(space) = model_space {
                 let mut base = self.caches.interaction_base_index_cache.borrow_mut();
                 if self.session.current_layout == "Model"
                     && space == self.interaction_space_key()
                     && base.as_ref().is_none_or(|(existing, _, _)| *existing < epoch)
-                    && self.direct_visibility_hides_only_since(epoch)
+                    && self.replay_interaction_changes_since(epoch)
+                        .is_some_and(|changes| changes.len() <= Self::INTERACTION_OVERLAY_MAX_HANDLES)
                 {
                     *base = Some((epoch, space, index));
+                    self.caches.interaction_overlay_index_cache.borrow_mut().take();
                     return true;
                 }
             }
@@ -11810,6 +12315,9 @@ impl Scene {
         true
     }
 
+    // Refresh in the background before a long edit session accumulates a large
+    // delta or a long polyline command exhausts the geometry journal.
+    const INTERACTION_OVERLAY_REFRESH_HANDLES: usize = 128;
     const INTERACTION_OVERLAY_MAX_HANDLES: usize = 2_048;
 
     fn full_space_interaction_overlay(&self, wires: &Arc<Vec<WireModel>>) -> Option<OverlayBase> {
@@ -11852,58 +12360,110 @@ impl Scene {
         &self,
         base_epoch: u64,
         changes: &[(Handle, ChangeKind)],
-    ) -> (
-        Arc<Vec<WireModel>>,
-        Arc<crate::scene::pick::interaction_index::InteractionIndex>,
-    ) {
-        let space_key = self.interaction_space_key();
-        {
-            let cache = self.caches.interaction_overlay_index_cache.borrow();
-            if let Some((epoch, cached_base, cached_space, wires, index)) = cache.as_ref() {
-                if *epoch == self.epochs.geometry_epoch
-                    && *cached_base == base_epoch
-                    && *cached_space == space_key
-                {
-                    return (Arc::clone(wires), Arc::clone(index));
-                }
+        resident: Option<&Arc<Vec<WireModel>>>,
+    ) -> Arc<InteractionOverlayIndex> {
+        let space = self.interaction_space_key();
+        let epoch = self.epochs.geometry_epoch;
+        let previous = self.caches.interaction_overlay_index_cache.borrow().clone();
+        if let Some(cache) = &previous {
+            if cache.epoch == epoch && cache.base_epoch == base_epoch && cache.space == space {
+                return Arc::clone(cache);
             }
         }
+        let started = crate::perf::enabled().then(iced::time::Instant::now);
+        let reusable = previous.as_ref()
+            .filter(|cache| cache.base_epoch == base_epoch && cache.space == space)
+            .and_then(|cache| {
+                let dirty: HashSet<Handle> = self.replay_since(cache.epoch)?
+                    .into_iter().map(|(handle, _)| handle).collect();
+                Some((cache, dirty))
+            });
         let block = self.interaction_block_handle();
         let frozen: Option<HashSet<Handle>> = self
             .interaction_viewport_frozen_layers()
             .map(|layers| layers.iter().copied().collect());
         let annotation_scale_handle = self.displayed_annotation_scale_handle();
         let all_visible = self.annotation_all_visible();
-
-        let changed_live: Vec<Handle> = changes
-            .iter()
-            .filter_map(|(handle, kind)| {
-                if matches!(kind, ChangeKind::Removed) {
+        let context = std::cell::OnceCell::new();
+        let mut wires = Vec::new();
+        let mut ranges = HashMap::default();
+        let mut rebuilt = 0;
+        let mut resident_reused = 0;
+        for &(handle, kind) in changes {
+            if matches!(kind, ChangeKind::Removed) {
+                continue;
+            }
+            let Some(entity) = self.session.document.get_entity(handle) else {
+                continue;
+            };
+            if !self.resident_entity_visible(
+                entity, block, frozen.as_ref(), annotation_scale_handle, all_visible,
+            ) {
+                continue;
+            }
+            let start = wires.len();
+            let old = reusable.as_ref().and_then(|(cache, dirty)| {
+                if dirty.contains(&handle) {
                     return None;
                 }
-
-                let entity = self.session.document.get_entity(*handle)?;
-                self.resident_entity_visible(
-                    entity,
-                    block,
-                    frozen.as_ref(),
-                    annotation_scale_handle,
-                    all_visible,
-                )
-                .then_some(*handle)
-            })
-            .collect();
-        let wires = Arc::new(self.wire_models_for(&changed_live));
-        let index =
-            Arc::new(crate::scene::pick::interaction_index::InteractionIndex::build(&wires));
-        *self.caches.interaction_overlay_index_cache.borrow_mut() = Some((
-            self.epochs.geometry_epoch,
-            base_epoch,
-            space_key,
-            Arc::clone(&wires),
-            Arc::clone(&index),
-        ));
-        (wires, index)
+                cache.ranges.get(&handle).map(|range| &cache.wires[range.clone()])
+            });
+            if let Some(old) = old {
+                wires.extend_from_slice(old);
+            } else {
+                // The draw path generally already patched this entity into
+                // the current resident set. Its exact geometry is snap-ready,
+                // except for hatches whose live boundaries are a separate path.
+                let reused = resident.filter(|_| !matches!(entity, EntityType::Hatch(_)))
+                    .is_some_and(|source| {
+                        let sets = self.tessellation.resident_wire_sets.borrow();
+                        let range = sets.values().find(|set| {
+                            set.epoch == epoch && Arc::ptr_eq(&set.wires, source)
+                        }).and_then(|set| set.layout.as_ref())
+                            .and_then(|layout| layout.ranges.get(&handle));
+                        if let Some(&(start, len)) = range {
+                            if let Some(run) = MemoRun::slots(start, len, source) {
+                                wires.extend_from_slice(run);
+                                return true;
+                            }
+                        }
+                        false
+                    });
+                if reused {
+                    resident_reused += 1;
+                } else {
+                    // Keep block instances compact. Pointer queries materialize
+                    // only the stubs intersecting their local aperture.
+                    rebuilt += 1;
+                    wires.extend(self.preview_wires_for_entity(&context, handle));
+                }
+            }
+            ranges.insert(handle, start..wires.len());
+        }
+        let wires = Arc::new(wires);
+        let tessellation_ms = crate::perf::elapsed_ms(started);
+        let index = Arc::new(InteractionIndex::build(&wires));
+        let mut slots = HashMap::default();
+        let mut next_ordinal: HashMap<u64, u32> = HashMap::default();
+        for (position, wire) in wires.iter().enumerate() {
+            if let Some(handle) = pipeline::wire_gpu::fast_parse_u64(&wire.name) {
+                let ordinal = next_ordinal.entry(handle).or_default();
+                slots.insert((handle, *ordinal), position as u32);
+                *ordinal += 1;
+            }
+        }
+        let total_ms = crate::perf::elapsed_ms(started);
+        if total_ms >= 10.0 {
+            crate::perf_record!(
+                "[perf] interaction-overlay-build total={total_ms:.1}ms tessellation={tessellation_ms:.1}ms rebuilt={rebuilt} resident_reused={resident_reused} live={} wires={}",
+                ranges.len(), wires.len(),
+            );
+        }
+        let cache = Arc::new(InteractionOverlayIndex {
+            epoch, base_epoch, space, wires, index, ranges, slots,
+        });
+        *self.caches.interaction_overlay_index_cache.borrow_mut() = Some(Arc::clone(&cache));
+        cache
     }
 
     fn interaction_overlay_wires(
@@ -11911,7 +12471,7 @@ impl Scene {
         base_keys: impl IntoIterator<Item = (u64, u32)>,
         changed_keys: impl IntoIterator<Item = (u64, u32)>,
         changes: &[(Handle, ChangeKind)],
-        changed_wires: &Arc<Vec<WireModel>>,
+        overlay: &InteractionOverlayIndex,
     ) -> OverlayGather {
         enum MemoSliceRef<'a> {
             Owned(&'a Arc<Vec<WireModel>>),
@@ -11952,7 +12512,13 @@ impl Scene {
                     || self.entity_temporarily_hidden(handle)
                     || !self.session.document.get_entity(handle).is_some_and(|entity| {
                         self.session.document.layers.get(&entity.common().layer)
-                            .is_none_or(|layer| !layer.flags.off && !layer.flags.frozen)
+                            .is_none_or(|layer| {
+                                !crate::scene::render_graph::layer_hides_entity(
+                                    &self.session.document,
+                                    entity,
+                                    layer,
+                                )
+                            })
                     })
                 {
                     prev_valid = false;
@@ -11989,7 +12555,9 @@ impl Scene {
         // handle, then retain only the exact wire ordinals the base index
         // reported.
         for (handle, ordinals) in misses {
-            let entity_wires = Arc::new(self.wire_models_for(&[handle]));
+            let entity_wires = Arc::new(
+                self.preview_wires_for_entity(&std::cell::OnceCell::new(), handle),
+            );
             for ordinal in ordinals {
                 if entity_wires.get(ordinal as usize).is_some() {
                     base_slots.insert((handle.value(), ordinal), wires.len() as u32);
@@ -11997,18 +12565,13 @@ impl Scene {
                 }
             }
         }
-        let changed_keys: HashSet<(u64, u32)> = changed_keys.into_iter().collect();
         let mut changed_slots = HashMap::default();
-        let mut next_ordinal: HashMap<u64, u32> = HashMap::default();
-        for (position, wire) in changed_wires.iter().enumerate() {
-            if let Some(handle) = pipeline::wire_gpu::fast_parse_u64(&wire.name) {
-                let ordinal = next_ordinal.entry(handle).or_default();
-                let key = (handle, *ordinal);
-                if changed_keys.contains(&key) {
-                    changed_slots.insert(key, wires.len() as u32);
-                    wires.push(changed_wires, position as u32);
+        for key in changed_keys {
+            if let Some(&position) = overlay.slots.get(&key) {
+                if let std::collections::hash_map::Entry::Vacant(entry) = changed_slots.entry(key) {
+                    entry.insert(wires.len() as u32);
+                    wires.push(&overlay.wires, position);
                 }
-                *ordinal += 1;
             }
         }
         (Arc::new(wires), base_slots, changed_slots)
@@ -12065,8 +12628,8 @@ impl Scene {
             };
             let key_ms = t0.elapsed().as_secs_f64() * 1000.0;
             let t_changed = iced::time::Instant::now();
-            let (changed_wires, changed_index) =
-                self.interaction_overlay_changed_index(base_epoch, &changes);
+            let overlay = self.interaction_overlay_changed_index(base_epoch, &changes, Some(&wires));
+            let changed_index = &overlay.index;
             let changed_ms = t_changed.elapsed().as_secs_f64() * 1000.0;
             let changed_parts =
                 snap.map(|category| changed_index.snap_candidate_parts_xy(aabb, category));
@@ -12080,7 +12643,7 @@ impl Scene {
                 keys.iter().copied(),
                 changed_keys,
                 &changes,
-                &changed_wires,
+                &overlay,
             );
             let local_ms = t_local.elapsed().as_secs_f64() * 1000.0;
             let t_remap = iced::time::Instant::now();
@@ -12247,8 +12810,8 @@ impl Scene {
             };
             let key_ms = t0.elapsed().as_secs_f64() * 1000.0;
             let t_changed = iced::time::Instant::now();
-            let (changed_wires, changed_index) =
-                self.interaction_overlay_changed_index(base_epoch, &changes);
+            let overlay = self.interaction_overlay_changed_index(base_epoch, &changes, Some(&wires));
+            let changed_index = &overlay.index;
             let changed_ms = t_changed.elapsed().as_secs_f64() * 1000.0;
             let changed_parts = snap.map(|category| {
                 changed_index.snap_candidate_parts_screen(
@@ -12268,7 +12831,7 @@ impl Scene {
                 keys.iter().copied(),
                 changed_keys,
                 &changes,
-                &changed_wires,
+                &overlay,
             );
             let local_ms = t_local.elapsed().as_secs_f64() * 1000.0;
             let t_remap = iced::time::Instant::now();
@@ -12358,9 +12921,9 @@ impl Scene {
         include_line_weight: bool,
     ) -> f32 {
         if let Some((base_epoch, base, changes)) = self.full_space_interaction_overlay(wires) {
-            let (_, changed) = self.interaction_overlay_changed_index(base_epoch, &changes);
+            let overlay = self.interaction_overlay_changed_index(base_epoch, &changes, Some(wires));
             base.pick_radius_px(
-                changed.pick_radius_px(base_radius_px, viewport_height_px, include_line_weight),
+                overlay.index.pick_radius_px(base_radius_px, viewport_height_px, include_line_weight),
                 viewport_height_px,
                 include_line_weight,
             )
@@ -14074,7 +14637,7 @@ impl Scene {
             return false;
         }
         if (layer
-            .map(|l| l.flags.off || l.flags.frozen)
+            .map(|l| crate::scene::render_graph::layer_hides_entity(&self.session.document, e, l))
             .unwrap_or(false)
             // Session LAYWALK: in a walked space, layers outside the visible
             // set hide exactly like frozen ones — in memory, for this space only.
@@ -14207,7 +14770,9 @@ impl Scene {
             }
             let layer = layer_for(e);
             if (layer
-                .map(|l| l.flags.off || l.flags.frozen)
+                .map(|l| {
+                    crate::scene::render_graph::layer_hides_entity(&self.session.document, e, l)
+                })
                 .unwrap_or(false)
                 || walk_hides(layer))
                 && !self.session.is_revealed(c.handle)
@@ -14469,6 +15034,7 @@ impl Scene {
         // or the PSLTSCALE factor; only there do complex linetypes ignore the
         // annotation scale.
         let paper = self.viewport_lt_for(anno_scale_override);
+        let paper = paper.as_ref();
         let t_blk = perf.then(iced::time::Instant::now);
         let blk_cache =
             self.block_cache_arc_for(annotation_scale_handle, all_visible, style_viewport);
@@ -14650,7 +15216,7 @@ impl Scene {
                         let mut solid_ranges = Vec::new();
                         for &e in chunk {
                             let h = e.common().handle;
-                            let w = tessellate_entity(
+                            let w = tessellate_entity_in(
                                 doc,
                                 sel,
                                 avp,
@@ -14714,7 +15280,7 @@ impl Scene {
                 let miss_pairs: Vec<(Handle, bool, Vec<WireModel>)> = misses
                     .par_iter()
                     .map(|&e| {
-                        let w = tessellate_entity(
+                        let w = tessellate_entity_in(
                             doc,
                             sel,
                             avp,
@@ -14758,7 +15324,7 @@ impl Scene {
             let out: Vec<WireModel> = visible
                 .into_par_iter()
                 .flat_map(|e| {
-                    tessellate_entity(
+                    tessellate_entity_in(
                         doc,
                         sel,
                         avp,
@@ -14799,7 +15365,7 @@ impl Scene {
                     continue;
                 }
                 let replacement = match self.sectioned_wire_entity(handle, &section) {
-                    Ok(Some(entity)) => Some(tessellate_entity(
+                    Ok(Some(entity)) => Some(tessellate_entity_in(
                         doc,
                         sel,
                         avp,
@@ -15623,6 +16189,18 @@ vis_a[layer={:.1} hidden={:.1} invis={:.1} walk={:.1} block={:.1} full={:.1}]",
                     && !name.eq_ignore_ascii_case("byblock")
             };
             add(&mut index.layers, &common.layer);
+            // A reference or dimension on a layer turned off stays drawn
+            // through its block, minus its layer-0 members: an off toggle
+            // must re-expand it, not reuse its memo (#5351).
+            if matches!(entity, EntityType::Insert(_) | EntityType::Dimension(_)) {
+                if let RenderHandles::SelfOnly(handle) | RenderHandles::EditedBlock(handle, _) =
+                    render_handles
+                {
+                    if let Some(target) = index.layers.get_mut(&normalize_name(&common.layer)) {
+                        target.block_users.insert(handle);
+                    }
+                }
+            }
             if is_direct_linetype(&common.linetype) {
                 add(&mut index.linetypes, &common.linetype);
             }
@@ -15947,7 +16525,7 @@ vis_a[layer={:.1} hidden={:.1} invis={:.1} walk={:.1} block={:.1} full={:.1}]",
                         frozen.as_ref(),
                         annotation_scale_handle,
                         all_visible,
-                    )
+                    ) && !self.on_layer_turned_off(entity)
                 })
             })
             .collect();
@@ -16405,12 +16983,7 @@ vis_a[layer={:.1} hidden={:.1} invis={:.1} walk={:.1} block={:.1} full={:.1}]",
         #[cfg(any(test, feature = "test-hooks"))]
         TESSELLATION_CONTEXTS.with(|count| count.set(count.get() + 1));
         let (bg, anno, annotation_scale_handle, paper) = self.tessellation_style();
-        let blk_cache = self.block_cache_arc_for(
-            annotation_scale_handle,
-            self.annotation_all_visible(),
-            self.session.active_viewport,
-        );
-        (bg, anno, annotation_scale_handle, blk_cache, paper)
+        (bg, anno, annotation_scale_handle, std::cell::OnceCell::new(), paper)
     }
 
     fn tessellation_style(&self) -> ([f32; 4], f32, Option<Handle>, bool) {
@@ -16457,6 +17030,15 @@ vis_a[layer={:.1} hidden={:.1} invis={:.1} walk={:.1} block={:.1} full={:.1}]",
             context.get_or_init(|| self.tessellation_context());
         let (bg, anno, annotation_scale_handle, paper) =
             (*bg, *anno, *annotation_scale_handle, *paper);
+        let blk_cache = entity_uses_block_cache(e).then(|| {
+            blk_cache.get_or_init(|| {
+                self.block_cache_arc_for(
+                    annotation_scale_handle,
+                    self.annotation_all_visible(),
+                    self.session.active_viewport,
+                )
+            }).as_ref()
+        });
         // tessellate_one is used for one-off lookups (hit test, properties).
         // Skip culling here so the caller always gets the full geometry.
         let mut wires = tessellate_entity(
@@ -16467,7 +17049,7 @@ vis_a[layer={:.1} hidden={:.1} invis={:.1} walk={:.1} block={:.1} full={:.1}]",
             anno,
             annotation_scale_handle,
             e,
-            Some(blk_cache),
+            blk_cache,
             None,
             None,
             paper.then_some(1.0),
@@ -16985,4 +17567,103 @@ fn image_clone_placement(
         let (u, v) = ((c * r1 - b * r2) / det, (a * r2 - b * r1) / det);
         [0, 1, 2].map(|i| k0[i] + u * f1[i] + v * f2[i])
     })
+}
+
+/// Whether two fill sets draw the same fills: the same models in the same
+/// order, over the same shared boundaries, with the same pattern, colour,
+/// scale and placement. Shared data is compared by pointer first and by
+/// value otherwise, since each build makes its own boundaries; floats are
+/// compared exactly, so two sets are merged only when nothing they draw can
+/// differ.
+fn same_fills(a: &[HatchModel], b: &[HatchModel]) -> bool {
+    fn same_arc<T: ?Sized + PartialEq>(x: &Option<Arc<T>>, y: &Option<Arc<T>>) -> bool {
+        match (x, y) {
+            (Some(x), Some(y)) => Arc::ptr_eq(x, y) || x == y,
+            (None, None) => true,
+            _ => false,
+        }
+    }
+    // Boundaries separate their rings with NaN, which no `==` matches:
+    // points are compared bit for bit.
+    fn same_points<const N: usize, F: Copy + Into<f64>>(x: &[[F; N]], y: &[[F; N]]) -> bool {
+        x.len() == y.len()
+            && x.iter().zip(y).all(|(x, y)| {
+                x.iter().zip(y).all(|(&a, &b)| {
+                    let (a, b): (f64, f64) = (a.into(), b.into());
+                    a.to_bits() == b.to_bits() || (a.is_nan() && b.is_nan())
+                })
+            })
+    }
+    fn same_boundary<F: Copy + Into<f64>>(x: &Option<Arc<Vec<[F; 2]>>>, y: &Option<Arc<Vec<[F; 2]>>>) -> bool {
+        match (x, y) {
+            (Some(x), Some(y)) => Arc::ptr_eq(x, y) || same_points(x, y),
+            (None, None) => true,
+            _ => false,
+        }
+    }
+    use model::hatch_model::{FillPlane, HatchPattern};
+    fn same_plane(x: &Option<FillPlane>, y: &Option<FillPlane>) -> bool {
+        match (x, y) {
+            (Some(x), Some(y)) => x.origin == y.origin && x.x_axis == y.x_axis && x.y_axis == y.y_axis,
+            (None, None) => true,
+            _ => false,
+        }
+    }
+    fn same_pattern(x: &HatchPattern, y: &HatchPattern) -> bool {
+        match (x, y) {
+            (HatchPattern::Solid, HatchPattern::Solid) => true,
+            (HatchPattern::Pattern(x), HatchPattern::Pattern(y)) => {
+                x.len() == y.len()
+                    && x.iter().zip(y).all(|(x, y)| {
+                        x.angle_deg == y.angle_deg
+                            && x.x0 == y.x0
+                            && x.y0 == y.y0
+                            && x.dx == y.dx
+                            && x.dy == y.dy
+                            && x.dashes == y.dashes
+                    })
+            }
+            (
+                HatchPattern::Gradient { angle_deg, color2, kind, invert, shift },
+                HatchPattern::Gradient {
+                    angle_deg: other_angle,
+                    color2: other_color2,
+                    kind: other_kind,
+                    invert: other_invert,
+                    shift: other_shift,
+                },
+            ) => {
+                angle_deg == other_angle
+                    && color2 == other_color2
+                    && kind == other_kind
+                    && invert == other_invert
+                    && shift == other_shift
+            }
+            _ => false,
+        }
+    }
+    a.len() == b.len()
+        && a.iter().zip(b).all(|(x, y)| {
+            x.entity == y.entity
+                && (Arc::ptr_eq(&x.boundary, &y.boundary) || same_points(&x.boundary, &y.boundary))
+                && same_boundary(&x.boundary_wcs, &y.boundary_wcs)
+                && same_boundary(&x.fill_plane_boundary, &y.fill_plane_boundary)
+                && same_arc(&x.boundary_exterior, &y.boundary_exterior)
+                && same_arc(&x.boundary_sources, &y.boundary_sources)
+                && same_arc(&x.boundary_paths, &y.boundary_paths)
+                && same_arc(&x.effective_layer, &y.effective_layer)
+                && same_plane(&x.fill_plane, &y.fill_plane)
+                && same_pattern(&x.pattern, &y.pattern)
+                && x.name == y.name
+                && x.color == y.color
+                && x.aci == y.aci
+                && x.scale == y.scale
+                && x.angle_offset == y.angle_offset
+                && x.line_weight_px == y.line_weight_px
+                && x.draw_depth == y.draw_depth
+                && x.style == y.style
+                && x.world_origin == y.world_origin
+                && x.pattern_origin == y.pattern_origin
+                && x.render_instance == y.render_instance
+        })
 }

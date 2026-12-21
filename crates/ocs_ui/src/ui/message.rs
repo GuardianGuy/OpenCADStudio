@@ -40,8 +40,14 @@ pub enum Message {
     ArrayClassic(crate::ui::window::array_classic::ArrayClassicMsg),
     /// The CONFORMSURFACE dialog.
     ConformSurface(crate::ui::window::conform_surface::ConformSurfaceMsg),
+    /// The SHRINKWRAP panel.
+    ShrinkWrap(crate::ui::window::shrink_wrap::ShrinkWrapMsg),
     /// The CREATECOMPOSITESURFACE palette.
     CompositeSurface(crate::ui::window::composite_surface::CompositeSurfaceMsg),
+    /// The SURFACEELEVATIONS panel.
+    SurfaceElevations(crate::ui::window::surface_elevations::SurfaceElevationsMsg),
+    /// The SURFACEOFFSET panel.
+    SurfaceOffset(crate::ui::window::surface_offset::SurfaceOffsetMsg),
     /// The CONFORMSTRING dialog.
     ConformString(crate::ui::window::conform_string::ConformStringMsg),
     /// The CONFORMDRAINAGE dialog.
@@ -286,6 +292,15 @@ pub enum Message {
     FilterDialog(crate::ui::messages::FilterMsg),
     /// The app's own title bar over the ribbon (see `ui::title_bar`).
     TitleBar(crate::ui::title_bar::TitleBarMsg),
+    /// User pressed on a detached document window's minimal header to drag it.
+    #[cfg(not(target_arch = "wasm32"))]
+    DocWindowBarPress(u64),
+    /// Title-bar actions (move, maximize, minimize, close, resize) for a detached document window.
+    #[cfg(not(target_arch = "wasm32"))]
+    DocWindowTitleBar(u64, crate::ui::title_bar::TitleBarMsg),
+    /// A message originating from a detached document window (identified by stable `DocumentTab.id`).
+    #[cfg(not(target_arch = "wasm32"))]
+    DocWindow(u64, Box<Message>),
     /// The operating-system windows tool dialogs open in.
     OsWindow(crate::ui::messages::OsWindowMsg),
     /// No-op — used as a fallback when a TabEvent has no host mapping.
@@ -388,6 +403,8 @@ pub enum Message {
     ParcelDialog(crate::ui::window::parcel_dialogs::ParcelDialogMsg),
     /// An edit in a window of the Feature Line menu.
     FeatureLineDialog(crate::ui::window::feature_line_dialogs::FeatureLineDialogMsg),
+    /// An edit in a window of the Grading menu or a press in its pallets.
+    GradingDialog(crate::ui::window::grading_dialogs::GradingDialogMsg),
     MTextDialog(crate::ui::window::mtext_dialogs::MTextDialogMsg),
     HyperlinkDialog(crate::ui::window::hyperlink_dialog::HyperlinkMsg),
     /// Check Spelling window.

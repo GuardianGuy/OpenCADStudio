@@ -432,6 +432,7 @@ const CODES: &[(&str, &str, &str)] = &[
     ("draw", "BLOCK", "BC"),
     ("draw", "BEDIT", "BE"),
     ("draw", "ATTEDIT", "AE"),
+    ("home_block_extension", "WBLOCK", "WB"),
     ("home_block_extension", "ATTDEF", "AD"),
     ("home_block_extension", "ATTMAN", "AM"),
     ("home_block_extension", "ATTSYNC", "AS"),
@@ -524,6 +525,11 @@ const CODES: &[(&str, &str, &str)] = &[
     ("model", "SECTION", "SN"),
     ("model", "SECTIONCULL", "SC"),
     ("model", "FLATSHOT", "FS"),
+    ("model", "VIEWBASE", "VB"),
+    ("model", "VIEWPROJ", "VP"),
+    ("model", "VIEWSECTION", "VS"),
+    ("model", "VIEWDETAIL", "VD"),
+    ("model", "VIEWUPDATE", "VU"),
     // Insert.
     ("insert", "Block", "BK"),
     ("insert", "INSERT_GALLERY", "BI"),
@@ -756,6 +762,7 @@ const CODES: &[(&str, &str, &str)] = &[
     // The reference Civil Home tab's Create Design panel.
     ("civil", "PARCEL_DROPDOWN", "PX"),
     ("civil", "FEATURE_LINE_DROPDOWN", "FL"),
+    ("civil", "GRADING_DROPDOWN", "GA"),
 ];
 
 fn code(scope: &str, target: &str) -> Option<&'static str> {

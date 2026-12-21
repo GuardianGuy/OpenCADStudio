@@ -169,6 +169,8 @@ pub enum ContextMenuEditMsg {
     Draft(String),
     /// Add the typed command.
     Add,
+    /// Add a suggested command, as (command, label).
+    AddCommand(String, String),
     Remove(usize),
     /// Move a user command up (`true`) or down.
     Move(usize, bool),
@@ -252,6 +254,8 @@ pub enum ModalKind {
     CorridorSurfaces,
     /// Create Cropped Surface.
     CropSurface,
+    /// The Grading menu's windows (the one on top of its stack).
+    Grading,
     /// Create Parcels - From objects / - Layout.
     ParcelCreate,
     /// Create Right Of Way.
@@ -345,8 +349,14 @@ pub enum ModalKind {
     ArrayClassic,
     /// CONFORMSURFACE: the surface conformance report's settings.
     ConformSurface,
+    /// SHRINKWRAP: closed lines around objects or in the spaces between.
+    ShrinkWrap,
     /// CREATECOMPOSITESURFACE: a composite surface's sources and method.
     CompositeSurface,
+    /// SURFACEELEVATIONS: a surface's colors by elevation.
+    SurfaceElevations,
+    /// SURFACEOFFSET: a surface offset inside boundaries.
+    SurfaceOffset,
     /// CONFORMSTRING: the string conformance report's settings.
     ConformString,
     /// CONFORMDRAINAGE: the drainage conformance report's settings.
@@ -1883,6 +1893,21 @@ pub enum TabMsg {
         to: usize,
         after: bool,
     },
+    /// Detach the drawing tab with this stable document id into its own peer OS window.
+    #[cfg(not(target_arch = "wasm32"))]
+    Detach(u64),
+    /// Re-attach a detached drawing tab back into the main window's tab bar.
+    #[cfg(not(target_arch = "wasm32"))]
+    Reattach {
+        tab_id: u64,
+        insert_before: Option<usize>,
+    },
+    /// User dragged a drawing tab vertically past the tear-out threshold off the tab bar.
+    #[cfg(not(target_arch = "wasm32"))]
+    TearOut {
+        from_idx: usize,
+        grab_offset: iced::Point,
+    },
     /// Close the tab with this document id. Carries the stable id, not a
     /// vector index: iced dispatches every message built from one view
     /// snapshot before rebuilding it, so an index captured alongside other
@@ -2110,6 +2135,15 @@ pub enum UnsavedDialogMsg {
     Discard,
     /// User clicked "Cancel" in the unsaved-changes dialog.
     Cancel,
+    // ── The list of open drawings shown when the application quits ──
+    /// Tick (save) or untick (discard) the drawing with this document id.
+    Pick(u64, bool),
+    /// Tick every drawing with unsaved changes.
+    SaveAll,
+    /// Untick every drawing with unsaved changes.
+    DiscardAll,
+    /// Save the ticked drawings one after the other, drop the rest, then quit.
+    Apply,
 }
 
 /// STL, STEP and FBX export and OBJ import: the file picked and the job's end: the messages it sends the application.
@@ -2293,6 +2327,9 @@ pub enum ToolWindowFrameMsg {
     DragRelease,
     /// A press on a tool dialog's frame: bring it to the front.
     Raise(ModalKind),
+    /// A tool dialog in a window of its own measured again after its
+    /// content changed size (see `refit_tool_window`).
+    Fitted(ModalKind, iced::Size),
 }
 
 /// The shared colour picker window and its colour books: the messages it sends the application.
@@ -2663,6 +2700,9 @@ pub enum DocumentFileMsg {
     /// A dragged file left the window without being dropped (desktop).
     #[cfg(not(target_arch = "wasm32"))]
     FilesHoveredLeft(iced::window::Id),
+    /// A file was dragged from the desktop and dropped on a specific OS window.
+    #[cfg(not(target_arch = "wasm32"))]
+    FileDroppedOn(iced::window::Id, std::path::PathBuf),
     /// A file was dragged from the desktop and dropped on the window (#344).
     FileDropped(std::path::PathBuf),
     FileOpened(u64, crate::loader::OpenDrawingResult),

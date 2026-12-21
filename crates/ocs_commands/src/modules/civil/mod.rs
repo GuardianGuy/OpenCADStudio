@@ -21,12 +21,15 @@ pub mod cloud_pick;
 pub mod traverse;
 pub mod traverse_pick;
 pub mod parcel_layout;
+pub mod grading_tools;
 pub mod parcel_solve;
 pub mod linework;
 pub mod quick_profile;
 pub mod water_drop;
 pub mod surface_tools;
 pub mod composite;
+pub mod surface_elevations;
+pub mod surface_offset;
 pub mod conform;
 pub mod conform_drainage;
 pub mod conform_string;
@@ -118,7 +121,6 @@ pub const COMMANDS: &[&str] = &[
     "ADDSECTIONBAND",
     "ADDSEGMENTLABEL",
     "ADDPARCELSEGMENTLABEL",
-    "CREATEGRADINGGROUP",
 ];
 
 const VIEW_OPTIONS: &[Opt] = &[
@@ -534,10 +536,6 @@ pub fn steps(name: &str) -> Option<Vec<Step>> {
             Step::Point { prompt: "Specify the label position:" },
             Step::Accept { prompt: "Press Enter to add the label or [Segment/Fraction]:", options: PARCEL_SEGMENT_LABEL_OPTIONS },
         ],
-        "CREATEGRADINGGROUP" => vec![
-            Step::Objects { prompt: "Select gradings to group or press Enter for an empty group:", filter: Gradings, slot: 0 },
-            Step::Accept { prompt: "Press Enter to create the grading group:", options: &[] },
-        ],
         _ => return None,
     })
 }
@@ -587,6 +585,7 @@ impl CadModule for CivilModule {
                                 ("SURFACEWATERSHEDS", "Watersheds", icon!("surfaces/watersheds")),
                                 ("SURFACECATCHMENT", "Catchment", icon!("surfaces/catchment")),
                                 ("SURFACESLOPEBANDS", "Slope Bands", icon!("surfaces/slopebands")),
+                                ("SURFACEELEVATIONS", "Elevation Colors", icon!("surfaces/elevations")),
                                 ("SURFACEELEVATIONBANDS", "Elevation Bands", icon!("surfaces/elevationbands")),
                                 ("SURFACEASPECTS", "Aspects", icon!("surfaces/aspects")),
                                 ("SURFACESLOPEARROWS", "Slope Arrows", icon!("surfaces/slopearrows")),
@@ -596,6 +595,7 @@ impl CadModule for CivilModule {
                                 ("SURFACEDELETEPOINT", "Delete Point", icon!("surfaces/deletepoint")),
                                 ("SURFACESWAPEDGE", "Swap Edge", icon!("surfaces/swapedge")),
                                 ("SURFACERAISE", "Raise/Lower Surface", icon!("surfaces/raise")),
+                                ("SURFACEOFFSET", "Offset Surface", icon!("surfaces/offset")),
                                 ("SURFACEBOUNDEDVOLUME", "Bounded Volume", icon!("surfaces/boundedvolume")),
                                 ("SURFACESMOOTH", "Smooth Surface", icon!("surfaces/smooth")),
                                 ("SURFACESIMPLIFY", "Simplify Surface", icon!("surfaces/simplify")),
@@ -646,6 +646,17 @@ impl CadModule for CivilModule {
                             ],
                             default: "",
                         },
+                        RibbonItem::LabeledDropdown {
+                            id: "GRADING_DROPDOWN",
+                            label: "Grading",
+                            icon: icon!("grading"),
+                            items: vec![
+                                ("GRADINGTOOLS", "Grading Creation Tools", icon!("grading")),
+                                ("CREATEGRADINGINFILL", "Create Grading Infill", icon!("gradinginfill")),
+                                ("CREATEGRADINGGROUP", "Create Grading Group", icon!("gradinggroup")),
+                            ],
+                            default: "",
+                        },
                         tool("CREATEALIGNMENT", "Create Alignment", icon!("alignment")),
                         tool("CREATEOFFSETALIGNMENT", "Create Offset Alignment", icon!("offsetalignment")),
                         tool("ADDDESIGNSPEEDS", "Add Design Speeds", icon!("designspeeds")),
@@ -668,7 +679,6 @@ impl CadModule for CivilModule {
                         tool("ADDSECTIONBAND", "Add Section Data Band", icon!("sectionband")),
                         tool("ADDSEGMENTLABEL", "Add Segment Label", icon!("segmentlabel")),
                         tool("ADDPARCELSEGMENTLABEL", "Add Parcel Segment Label", icon!("parcelsegmentlabel")),
-                        tool("CREATEGRADINGGROUP", "Create Grading Group", icon!("gradinggroup")),
                     ],
                 },
                 RibbonGroup {

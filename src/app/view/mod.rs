@@ -521,6 +521,10 @@ pub(crate) fn window_event_with_context(
     #[cfg_attr(target_arch = "wasm32", allow(unused_variables))] is_main: bool,
 ) -> Option<Message> {
     use iced::event::Status;
+    #[cfg(not(target_arch = "wasm32"))]
+    let is_doc_win = crate::app::tool_windows::is_document_window(win_id);
+    #[cfg(target_arch = "wasm32")]
+    let is_doc_win = false;
     // A pallet's window dragged by its title bar: its raw pointer, which the
     // system keeps sending while the button is held, even outside it.
     #[cfg(not(target_arch = "wasm32"))]
@@ -565,7 +569,7 @@ pub(crate) fn window_event_with_context(
         // A popup (a tab's right-click menu) that the press closed still
         // takes the release of that press, so the viewport never hears it.
         iced::Event::Mouse(iced::mouse::Event::ButtonReleased(iced::mouse::Button::Left))
-            if status == Status::Captured && is_main =>
+            if status == Status::Captured && (is_main || is_doc_win) =>
         {
             crate::ui::ribbon::keytip_pointer_pressed();
             Some(Message::Viewport(ViewportMsg::LeftReleaseCaptured))
@@ -598,7 +602,7 @@ pub(crate) fn window_event_with_context(
             text,
             repeat,
             ..
-        }) if !is_main => {
+        }) if !is_main && !is_doc_win => {
             let name = match key {
                 keyboard::Key::Character(ref value)
                     if status == Status::Ignored
@@ -670,7 +674,9 @@ pub(crate) fn window_event_with_context(
             Some(Message::OsWindow(OsWindowMsg::Key(win_id, name.to_string())))
         }
         #[cfg(not(target_arch = "wasm32"))]
-        iced::Event::Keyboard(keyboard::Event::KeyReleased { .. }) if !is_main => None,
+        iced::Event::Keyboard(keyboard::Event::KeyReleased { .. }) if !is_main && !is_doc_win => {
+            None
+        }
         iced::Event::Window(window::Event::Resized(sz)) => {
             Some(Message::Window(WindowMsg::Resized(sz.width, sz.height)))
         }
@@ -701,6 +707,11 @@ pub(crate) fn window_event_with_context(
         iced::Event::Window(window::Event::FilesHoveredLeft) => Some(Message::DocumentFile(
             DocumentFileMsg::FilesHoveredLeft(win_id),
         )),
+        #[cfg(not(target_arch = "wasm32"))]
+        iced::Event::Window(window::Event::FileDropped(path)) => {
+            Some(Message::DocumentFile(DocumentFileMsg::FileDroppedOn(win_id, path)))
+        }
+        #[cfg(target_arch = "wasm32")]
         iced::Event::Window(window::Event::FileDropped(path)) => {
             Some(Message::DocumentFile(DocumentFileMsg::FileDropped(path)))
         }
@@ -885,8 +896,11 @@ pub(crate) fn window_event_with_context(
                     physical().or_else(|| shortcut_key_name(&key, modifiers))
                 }
                 // A keypad digit names its digit whatever the key reports
-                // with Ctrl held (#5046).
-                _ if matches!(&physical_key, keyboard::key::Physical::Code(code) if format!("{code:?}").starts_with("Numpad")) => {
+                // with Ctrl held (#5046). With NumLock off the key is its
+                // navigation key (Ctrl+9 there is Ctrl+PageUp, #5327).
+                _ if !matches!(key, keyboard::Key::Named(_))
+                    && matches!(&physical_key, keyboard::key::Physical::Code(code) if format!("{code:?}").starts_with("Numpad")) =>
+                {
                     physical().or_else(|| shortcut_key_name(&key, modifiers))
                 }
                 _ => shortcut_key_name(&key, modifiers).or_else(physical),
@@ -1143,25 +1157,14 @@ impl OpenCADStudio {
         element
     }
 
-    /// The primary window: viewport, ribbon, tab bar, status bar. Split out of
-    /// `view` so the single-window web build can render it directly, bypassing
-    /// the multi-window id dispatch above (the web build has no extra windows).
-    pub fn view_main(&self) -> Element<'_, Message> {
-        // Section marks for `view-detail`. A closure over a RefCell rather
-        // than one binding per section: two of these sections sit inside a
-        // nested block and would otherwise be out of scope at the report.
-        let view_t0 = crate::perf::enabled().then(iced::time::Instant::now);
-        let view_marks: std::cell::RefCell<Vec<(&'static str, f64)>> =
-            std::cell::RefCell::new(Vec::with_capacity(8));
-        let mark = |name: &'static str| {
-            if let Some(t0) = view_t0 {
-                view_marks
-                    .borrow_mut()
-                    .push((name, t0.elapsed().as_secs_f64() * 1000.0));
-            }
-        };
-
-        let i = self.active_tab;
+    /// Builds the full interactive CAD viewport stack (GPU shaders, grid,
+    /// overlays, viewcube, controls, menus) for document tab `i`. Shared
+    /// between the main window and detached peer document windows.
+    fn build_document_viewport<'a>(
+        &'a self,
+        i: usize,
+        mark: &dyn Fn(&'static str),
+    ) -> iced::widget::Stack<'a, Message> {
         let tab = &self.tabs[i];
         // Dynamic input is built before the status bar and properties panel,
         // so seed its shared formatter here rather than relying on either of
@@ -1491,15 +1494,24 @@ bg={bg_ms:.1}ms n={view_count}"
             // `sel_ref` is a borrowed view for field reads; the widget owns
             // the Arc clone. No `selection` mutation occurs inside this block.
             let sel_ref = tab.scene.selection.borrow();
-            let snap_info = tab.snap_result.map(|s| (s.screen, s.snap_type));
-            let snap_ext_base = tab.snap_result.and_then(|s| s.extension_base);
-            let snap_ext_base2 = tab.snap_result.and_then(|s| s.extension_base2);
+            let is_active_tab = i == self.active_tab;
+            let snap_info = is_active_tab
+                .then(|| tab.snap_result.map(|s| (s.screen, s.snap_type)))
+                .flatten();
+            let snap_ext_base = is_active_tab
+                .then(|| tab.snap_result.and_then(|s| s.extension_base))
+                .flatten();
+            let snap_ext_base2 = is_active_tab
+                .then(|| tab.snap_result.and_then(|s| s.extension_base2))
+                .flatten();
 
-            let show_grips = tab.active_cmd.is_none()
-                || tab
-                    .active_cmd
-                    .as_ref()
-                    .is_some_and(|cmd| cmd.name() == "STRETCH");
+            // The box a table cell is typed in has no grips on it.
+            let show_grips = tab.scene.table_edit.table_cell_editing.is_none()
+                && (tab.active_cmd.is_none()
+                    || tab
+                        .active_cmd
+                        .as_ref()
+                        .is_some_and(|cmd| cmd.name() == "STRETCH"));
 
             // Screen grips with the object they belong to, for the frames.
             let mut owned_grips: Vec<(
@@ -2672,7 +2684,8 @@ bg={bg_ms:.1}ms n={view_count}"
         // between boxes; typing locks a box to a fixed value while the
         // rest keep tracking the cursor. The field set is maintained in
         // `tab.dyn_fields` by `sync_dyn_fields`.
-        let dyn_input_overlay: Option<Element<'_, Message>> = if self.dyn_boxes_shown() {
+        let dyn_input_overlay: Option<Element<'_, Message>> =
+            if i == self.active_tab && self.dyn_boxes_shown() {
             let w = tab.last_cursor_world;
             let base = tab.dyn_anchor.or(self.point_input.last_point);
             // A single distance field on an acquired tracking ray is measured
@@ -2682,7 +2695,7 @@ bg={bg_ms:.1}ms n={view_count}"
             let tracking_distance = if tab.dyn_fields.len() == 1
                 && tab.dyn_fields[0].component == DynComponent::Distance
             {
-                self.active_distance_ray(self.active_tab)
+                self.active_distance_ray(i)
                     .and_then(|(origin, direction)| {
                         let axis = direction.try_normalize()?;
                         Some((w - origin).dot(axis).abs())
@@ -3611,7 +3624,7 @@ bg={bg_ms:.1}ms n={view_count}"
             // Reserve the overlaid command line when placing cursor-anchored panels.
             mark("chrome");
             let command_line_inset = command_line_inset(self);
-            if let Some((at, menu)) = self.geometry_cleanup_marker_menu(self.active_tab) {
+            if let Some((at, menu)) = self.geometry_cleanup_marker_menu(i) {
                 // The menu starts on the marker's corner, so the pointer goes
                 // from the marker onto it with no gap between them.
                 let reach = crate::ui::window::geometry_cleanup::MARKER_REACH * 0.5;
@@ -3623,7 +3636,7 @@ bg={bg_ms:.1}ms n={view_count}"
                 ));
             }
             // The conversation of the one selected review note, beside it.
-            if let Some((at, card)) = self.review_note_card(self.active_tab) {
+            if let Some((at, card)) = self.review_note_card(i) {
                 viewport_stack = viewport_stack.push(overlay::position_canvas_overlay_clamped(
                     at,
                     command_line_inset,
@@ -3631,24 +3644,26 @@ bg={bg_ms:.1}ms n={view_count}"
                     card,
                 ));
             }
-            if let Some((cursor, tip)) = self.hovered_dynamic_grip_tip() {
-                viewport_stack =
-                    viewport_stack.push(overlay::grip_tip_overlay(cursor, command_line_inset, tip));
-            }
-            if !tab.is_start {
-                if let Some(readout) = self.measurement_readout(self.active_tab) {
-                    viewport_stack = viewport_stack.push(overlay::measurement_overlay(
-                        readout.anchor,
-                        command_line_inset,
-                        readout.text,
-                    ));
+            if i == self.active_tab {
+                if let Some((cursor, tip)) = self.hovered_dynamic_grip_tip() {
+                    viewport_stack =
+                        viewport_stack.push(overlay::grip_tip_overlay(cursor, command_line_inset, tip));
+                }
+                if !tab.is_start {
+                    if let Some(readout) = self.measurement_readout(i) {
+                        viewport_stack = viewport_stack.push(overlay::measurement_overlay(
+                            readout.anchor,
+                            command_line_inset,
+                            readout.text,
+                        ));
+                    }
                 }
             }
             // Quick Properties: stay near the selection cursor, flipping around
             // it as needed to remain inside the visible drawing area.
             // Floating (QPLOCATION 1): where it was last dragged.
             // It steps aside once a command runs or something is typed (#2458).
-            if self.prefs.quick_properties
+            if i == self.active_tab && self.prefs.quick_properties
                 && !tab.is_start
                 && tab.active_cmd.is_none()
                 && self.command_line.input.is_empty()
@@ -3906,6 +3921,8 @@ bg={bg_ms:.1}ms n={view_count}"
                         .session.document
                         .text_styles
                         .iter()
+                        // A shape file's style has no name of its own.
+                        .filter(|s| !s.is_shape_file && !s.name.is_empty())
                         .map(|s| s.name.clone())
                         .collect();
                     let (camera, bounds) =
@@ -3958,6 +3975,7 @@ bg={bg_ms:.1}ms n={view_count}"
                             x,
                             y,
                             height: ed.height_value() as f32,
+                            fill: None,
                             corners: [
                                 point(left, top),
                                 point(left + width, top),
@@ -3996,9 +4014,221 @@ bg={bg_ms:.1}ms n={view_count}"
         }
 
         if self.panels_shown.show_node_graph && !tab.is_start {
-            let sections = self.graph_all_sections(self.active_tab);
+            let sections = self.graph_all_sections(i);
             viewport_stack = viewport_stack.push(tab.graph.view(sections, self.prefs.node_graph_links));
         }
+
+        viewport_stack
+    }
+
+    /// Renders a detached peer drawing window (`Detached::Document(tab_id)`):
+    /// single custom-drawn title bar (reusing `ui::title_bar`, matching the main
+    /// window's platform button style with a compact Dock-back action) + full CAD
+    /// viewport + compact bottom Model/Layout & coordinate bar. Ribbon and dock
+    /// palettes remain in the main window and target whichever drawing is active.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn view_detached_document<'a>(
+        &'a self,
+        window: &'a crate::app::tool_windows::OsWindow,
+        tab_id: u64,
+    ) -> Option<Element<'a, Message>> {
+        use crate::ui::style::{chrome, kit_metrics as km, text as ui_text};
+        let idx = self.tabs.iter().position(|t| t.id == tab_id)?;
+        let tab = &self.tabs[idx];
+        let is_active_target = idx == self.active_tab;
+
+        let viewport_stack = self.build_document_viewport(idx, &|_| {});
+        let viewport: Element<'a, Message> = Element::from(viewport_stack)
+            .map(move |msg| Message::DocWindow(tab_id, Box::new(msg)));
+
+        let header: Element<'a, Message> = if self.draws_title_bar() {
+            crate::ui::title_bar::view_document(
+                &tab.tab_display_name(),
+                tab.dirty,
+                is_active_target,
+                window.maximized,
+                window.title_bar_pressed,
+                tab_id,
+            )
+        } else {
+            let mut label = row![].spacing(km::TAB_INNER_GAP).align_y(iced::Center);
+            if tab.dirty {
+                label = label.push(crate::ui::kit::menu::dot(
+                    km::DIRTY_DOT,
+                    if is_active_target {
+                        chrome::strong
+                    } else {
+                        chrome::tab_text
+                    },
+                ));
+            }
+            label = label.push(
+                text(tab.tab_display_name())
+                    .size(ui_text::UI)
+                    .line_height(ui_text::line())
+                    .wrapping(iced::widget::text::Wrapping::None),
+            );
+            let drag_bar = mouse_area(
+                container(label)
+                    .width(Fill)
+                    .height(iced::Length::Fixed(km::TAB_H))
+                    .padding([0, 8])
+                    .align_y(iced::Center),
+            )
+            .on_press(Message::DocWindowBarPress(tab_id))
+            .on_double_click(Message::Tab(TabMsg::Reattach {
+                tab_id,
+                insert_before: None,
+            }))
+            .interaction(iced::mouse::Interaction::Grab);
+            let dock_back_btn = button(
+                text(t!("Dock to Main Window"))
+                    .size(ui_text::UI)
+                    .wrapping(iced::widget::text::Wrapping::None),
+            )
+            .on_press(Message::Tab(TabMsg::Reattach {
+                tab_id,
+                insert_before: None,
+            }))
+            .padding([2, 8])
+            .height(iced::Length::Fixed(km::TAB_H))
+            .style(tab_bar_button_style);
+            let close_btn = crate::ui::dock::title_button(
+                crate::ui::icons::tinted(crate::ui::icons::CLOSE, km::TITLE_ICON, chrome::text),
+                Message::Tab(TabMsg::Close(tab_id)),
+            );
+            container(
+                row![drag_bar, dock_back_btn, Space::new().width(4.0), close_btn]
+                    .align_y(iced::Center)
+                    .width(Fill),
+            )
+            .width(Fill)
+            .height(iced::Length::Fixed(km::TAB_H + 4.0))
+            .padding([2, 4])
+            .style(|theme: &Theme| container::Style {
+                background: Some(Background::Color(chrome::bar(theme))),
+                ..Default::default()
+            })
+            .into()
+        };
+
+        let layout_names = tab.scene.cached_layout_names();
+        let current_layout = tab.scene.session.current_layout.as_str();
+        let mut layout_row = row![].spacing(2).align_y(iced::Center);
+        for name in layout_names.iter() {
+            let selected = name == current_layout;
+            let label = if name == "Model" {
+                t!("Model").into_owned()
+            } else {
+                name.clone()
+            };
+            let target_name = name.clone();
+            let btn = button(
+                text(label)
+                    .size(ui_text::UI)
+                    .wrapping(iced::widget::text::Wrapping::None),
+            )
+            .on_press(Message::DocWindow(
+                tab_id,
+                Box::new(Message::Layout(crate::ui::messages::LayoutMsg::Switch(target_name))),
+            ))
+            .padding([2, 8])
+            .style(move |theme: &Theme, status| {
+                let mut st = tab_bar_button_style(theme, status);
+                if selected {
+                    st.background = Some(Background::Color(chrome::surface(theme)));
+                    st.text_color = chrome::strong(theme);
+                }
+                st
+            });
+            layout_row = layout_row.push(btn);
+        }
+
+        let coord_world = if tab.editing_model_space() {
+            tab.ucs_xform().to_ucs(tab.last_cursor_world)
+        } else {
+            tab.last_cursor_world
+        };
+        let coord_text = format!(
+            "{:.3}, {:.3}, {:.3}",
+            coord_world.x, coord_world.y, coord_world.z
+        );
+        let active_badge = if is_active_target {
+            t!("Active")
+        } else {
+            t!("Click to activate")
+        };
+
+        let footer = container(
+            row![
+                layout_row,
+                Space::new().width(Fill),
+                text(active_badge).size(ui_text::UI),
+                Space::new().width(12.0),
+                text(coord_text).size(ui_text::UI),
+            ]
+            .align_y(iced::Center)
+            .width(Fill),
+        )
+        .width(Fill)
+        .height(iced::Length::Fixed(24.0))
+        .padding([2, 8])
+        .style(|theme: &Theme| container::Style {
+            background: Some(Background::Color(chrome::strip(theme))),
+            text_color: Some(chrome::tab_text(theme)),
+            ..Default::default()
+        });
+
+        let base: Element<'a, Message> = column![header, viewport, footer]
+            .width(Fill)
+            .height(Fill)
+            .into();
+
+        let top = if let Some(drop_ol) = self.file_drop_overlay_for(window.id) {
+            stack![base, drop_ol].width(Fill).height(Fill).into()
+        } else {
+            base
+        };
+        let frameless = crate::ui::title_bar::frameless();
+        let line = if frameless && !window.maximized {
+            crate::ui::icons::hairline_at(window.scale)
+        } else {
+            0.0
+        };
+        let outlined = crate::ui::title_bar::window_outline(top, line);
+        let framed = crate::ui::title_bar::with_resize_edges_by(
+            outlined,
+            frameless && !window.maximized,
+            move |dir| {
+                Message::DocWindowTitleBar(tab_id, crate::ui::title_bar::TitleBarMsg::Resize(dir))
+            },
+        );
+        Some(framed)
+    }
+
+    /// The primary window: viewport, ribbon, tab bar, status bar. Split out of
+    /// `view` so the single-window web build can render it directly, bypassing
+    /// the multi-window id dispatch above (the web build has no extra windows).
+    pub fn view_main(&self) -> Element<'_, Message> {
+        let view_t0 = crate::perf::enabled().then(iced::time::Instant::now);
+        let view_marks: std::cell::RefCell<Vec<(&'static str, f64)>> =
+            std::cell::RefCell::new(Vec::with_capacity(8));
+        let mark = |name: &'static str| {
+            if let Some(t0) = view_t0 {
+                view_marks
+                    .borrow_mut()
+                    .push((name, t0.elapsed().as_secs_f64() * 1000.0));
+            }
+        };
+
+        let main_idx = self.main_window_tab_index();
+        let viewport_stack = self.build_document_viewport(main_idx, &mark);
+
+        // Ribbon, dock panels, title bar and status bar always track `active_tab`
+        // (whether docked in the main window or focused in a detached drawing window).
+        let tab = &self.tabs[self.active_tab];
+        let is_paper = tab.scene.session.current_layout != "Model";
+        let thumbnail_capture_clean = self.thumbnail_capture_clean;
 
         // Docked pallets: each edge's icon strip and shown group (see
         // `app::dock`).
@@ -4039,16 +4269,27 @@ bg={bg_ms:.1}ms n={view_count}"
         }
         let viewport: Element<'_, Message> =
             crate::ui::wrap_bar::PosReport::new(VIEWPORT_CAPTURE_BOUNDS_ID, viewport_stack).into();
+        #[cfg(not(target_arch = "wasm32"))]
+        let viewport: Element<'_, Message> = if main_idx != self.active_tab {
+            let main_tab_id = self.tabs[main_idx].id;
+            viewport.map(move |msg| Message::DocWindow(main_tab_id, Box::new(msg)))
+        } else {
+            viewport
+        };
         // The drawing tabs sit over the drawing, between the docks, unless
         // they are set to run across the window above the palettes.
         let center: Element<'_, Message> = if self.doc_tabs_in_center() {
             column![
                 doc_tab_bar(
                     &self.tabs,
-                    self.active_tab,
+                    main_idx,
                     self.doc_tabs_ui.hovered_doc_tab,
                     self.doc_tabs_ui.doc_tab_menu,
                     self.doc_tabs_ui.file_tabs_above_docks,
+                    #[cfg(not(target_arch = "wasm32"))]
+                    &self.windows.detached_tabs,
+                    #[cfg(not(target_arch = "wasm32"))]
+                    self.windows.tab_bar_drop_hover,
                 ),
                 viewport
             ]
@@ -4255,6 +4496,21 @@ bg={bg_ms:.1}ms n={view_count}"
                     self.windows.title_bar_pressed,
                 ));
             }
+            let tabs_above_ribbon =
+                self.panels_shown.show_file_tabs && self.doc_tabs_ui.file_tabs_above_ribbon;
+            if tabs_above_ribbon {
+                col = col.push(doc_tab_bar(
+                    &self.tabs,
+                    main_idx,
+                    self.doc_tabs_ui.hovered_doc_tab,
+                    self.doc_tabs_ui.doc_tab_menu,
+                    true,
+                    #[cfg(not(target_arch = "wasm32"))]
+                    &self.windows.detached_tabs,
+                    #[cfg(not(target_arch = "wasm32"))]
+                    self.windows.tab_bar_drop_hover,
+                ));
+            }
             if self.clean_screen_saved.clean_screen {
                 // Clean screen keeps the menu row, led by the compact logo;
                 // under the app's title bar, which holds both, it is alone.
@@ -4292,13 +4548,20 @@ bg={bg_ms:.1}ms n={view_count}"
             // PERF; zero cost otherwise).
             mark("ribbon");
             // The ribbon's own 1 px bottom line runs across the docks too.
-            if self.panels_shown.show_file_tabs && self.doc_tabs_ui.file_tabs_above_docks {
+            if self.panels_shown.show_file_tabs
+                && self.doc_tabs_ui.file_tabs_above_docks
+                && !tabs_above_ribbon
+            {
                 col = col.push(doc_tab_bar(
                     &self.tabs,
-                    self.active_tab,
+                    main_idx,
                     self.doc_tabs_ui.hovered_doc_tab,
                     self.doc_tabs_ui.doc_tab_menu,
                     self.doc_tabs_ui.file_tabs_above_docks,
+                    #[cfg(not(target_arch = "wasm32"))]
+                    &self.windows.detached_tabs,
+                    #[cfg(not(target_arch = "wasm32"))]
+                    self.windows.tab_bar_drop_hover,
                 ));
             }
             let col = col.push(center_stack);
@@ -4575,6 +4838,15 @@ bg={bg_ms:.1}ms n={view_count}"
             iced::widget::Space::new().width(0).height(0).into()
         };
 
+        // A save the user asked for shows while it writes (#5320).
+        #[cfg(not(target_arch = "wasm32"))]
+        let saving_layer: Element<'_, Message> = match self.manual_saves_running() {
+            names if names.is_empty() => iced::widget::Space::new().width(0).height(0).into(),
+            names => crate::ui::window::open_progress::saving_view(&names, iced::time::Instant::now()),
+        };
+        #[cfg(target_arch = "wasm32")]
+        let saving_layer: Element<'_, Message> = iced::widget::Space::new().width(0).height(0).into();
+
         // A minimized ribbon's popup lies over the drawing, under dropdowns.
         let ribbon_popup_layer: Element<'_, Message> = if self.clean_screen_saved.clean_screen || self.prefs.ribbon_closed {
             None
@@ -4642,6 +4914,7 @@ bg={bg_ms:.1}ms n={view_count}"
             search_layer,
             ribbon_menu_layer,
             snap_override_layer,
+            saving_layer,
             open_progress_layer,
             keytip_layer,
         ];
@@ -4772,6 +5045,15 @@ bg={bg_ms:.1}ms n={view_count}"
         self.with_window_frame(top, covered)
     }
 
+    /// Translucent drop-zone overlay shown while an external file is dragged over a window.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn file_drop_overlay_for<'a>(
+        &self,
+        win_id: window::Id,
+    ) -> Option<Element<'a, Message>> {
+        (self.windows.file_drop_hover_window == Some(win_id)).then(file_drop_overlay)
+    }
+
     /// The window without a system frame: invisible edges to resize it by
     /// and, while a dialog's backdrop `covered` the title bar, its window
     /// buttons and empty space laid over the backdrop, so the window can
@@ -4859,21 +5141,34 @@ impl OpenCADStudio {
         // (currently just the open-progress indicator). Without this gate the
         // app burned 2-3% CPU continuously redrawing an unchanged view.
         // See #18.
-        let needs_frames = self
-            .file_jobs.opening
-            .as_ref()
-            .is_some_and(|progress| progress.recovery_error.is_none());
+        #[cfg(not(target_arch = "wasm32"))]
+        let saving = self.tabs.iter().any(|tab| self.manual_save_running(tab.id));
+        #[cfg(target_arch = "wasm32")]
+        let saving = false;
+        let needs_frames = saving
+            || self
+                .file_jobs
+                .opening
+                .as_ref()
+                .is_some_and(|progress| progress.recovery_error.is_none());
         let frames = if needs_frames {
             crate::app::tool_windows::main_window_frames().map(Message::Tick)
         } else {
             Subscription::none()
         };
-        // While the command-line overlay is still displaying any
-        // recently-pushed history entry that is expiring, re-render every frame so the
-        // entry disappears at the moment its visible window expires.
-        // The subscription auto-stops once no entry is expiring.
-        let history_tick = if self.command_line.has_expiring_history() || self.input_search_pending() {
+        // A history line above the command line shows whole until its fade
+        // time is up and then goes: one wake just after that moment redraws
+        // it. Asking for every frame of the wait kept a core busy for
+        // COMMANDLINEFADETIME after each command, a layout switch or an open.
+        // The wait is rounded up to whole 100 ms, so the timer is not made
+        // anew on every message (the web's is an interval of its own). The
+        // suggestions still follow a pause in the typing frame by frame.
+        let history_tick = if self.input_search_pending() {
             crate::app::tool_windows::main_window_frames().map(Message::Tick)
+        } else if let Some(left) = self.command_line.next_history_expiry() {
+            let steps = u64::try_from(left.as_millis() / 100).unwrap_or(u64::MAX - 1) + 1;
+            every(std::time::Duration::from_millis(steps.saturating_mul(100)))
+                .map(|_| Message::Tick(iced::time::Instant::now()))
         } else {
             Subscription::none()
         };
@@ -4970,6 +5265,13 @@ impl OpenCADStudio {
                 .map(|_| Message::Tick(iced::time::Instant::now()))
         } else if self.tabs[self.active_tab].scene.is_settling() {
             crate::app::tool_windows::main_window_frames().map(Message::Tick)
+        } else if crate::scene::pipeline::wire_lod::levels_pending()
+            || self.tabs[self.active_tab].scene.geometry_settling()
+        {
+            // A level of detail built off the render path lands while the
+            // view is still: a frame draws it.
+            every(std::time::Duration::from_millis(50))
+                .map(|_| Message::Tick(iced::time::Instant::now()))
         } else {
             Subscription::none()
         };
@@ -5341,11 +5643,16 @@ impl OpenCADStudio {
 /// cursor-relative placement, boundary clamping, and dismissal.
 fn doc_tab_context_menu(
     tab_idx: usize,
+    tab_id: u64,
     has_current_path: bool,
     has_other_drawings: bool,
 ) -> Element<'static, Message> {
     use crate::ui::kit::menu::Item;
     let mut items = vec![
+        #[cfg(not(target_arch = "wasm32"))]
+        Item::new(t!("Move to New Window"), Message::Tab(TabMsg::Detach(tab_id))),
+        #[cfg(not(target_arch = "wasm32"))]
+        Item::Separator,
         Item::new(t!("Save All"), Message::DocTab(DocTabMsg::SaveAll)),
         Item::new(t!("Close All"), Message::DocTab(DocTabMsg::CloseAll)),
         Item::new(
@@ -5354,6 +5661,7 @@ fn doc_tab_context_menu(
         )
         .enabled(has_other_drawings),
     ];
+    let _ = tab_id;
     if cfg!(not(target_arch = "wasm32")) {
         items.push(Item::Separator);
         items.push(
@@ -5601,14 +5909,29 @@ pub(super) fn doc_tab_bar<'a>(
     hovered_tab: Option<usize>,
     menu_open: bool,
     above_docks: bool,
+    #[cfg(not(target_arch = "wasm32"))]
+    detached_tabs: &'a std::collections::HashMap<u64, crate::app::tool_windows::WindowPlacement>,
+    #[cfg(not(target_arch = "wasm32"))]
+    drop_hover: Option<Option<usize>>,
 ) -> Element<'a, Message> {
     use crate::ui::kit::menu;
     use crate::ui::style::{chrome, kit_metrics as km, text as ui_text};
     let mut items: Vec<Element<'_, Message>> = Vec::new();
+    let is_detached = |tab_id: u64| -> bool {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            detached_tabs.contains_key(&tab_id)
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = tab_id;
+            false
+        }
+    };
     let drag_targets: std::sync::Arc<[usize]> = tabs
         .iter()
         .enumerate()
-        .filter_map(|(idx, tab)| (!tab.is_start).then_some(idx))
+        .filter_map(|(idx, tab)| (!tab.is_start && !is_detached(tab.id)).then_some(idx))
         .collect::<Vec<_>>()
         .into();
 
@@ -5643,8 +5966,21 @@ pub(super) fn doc_tab_bar<'a>(
     }
 
     for (idx, tab) in tabs.iter().enumerate() {
-        if tab.is_start {
+        if tab.is_start || is_detached(tab.id) {
             continue;
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        if drop_hover == Some(Some(idx)) {
+            items.push(
+                container(Space::new().width(3.0).height(km::TAB_H))
+                    .style(|theme: &Theme| container::Style {
+                        background: Some(Background::Color(
+                            theme.palette().primary.strong.color,
+                        )),
+                        ..Default::default()
+                    })
+                    .into(),
+            );
         }
         let is_active = idx == active_tab;
         let is_hovered = hovered_tab == Some(idx);
@@ -5709,14 +6045,15 @@ pub(super) fn doc_tab_bar<'a>(
         });
 
         let has_current_path = tab.current_path.is_some();
-        let has_other_drawings = drag_targets.len() > 1;
+        let has_other_drawings = tabs.iter().filter(|t| !t.is_start).count() > 1;
+        let tab_id = tab.id;
         // Resting on the tab lists its layouts, in a layer of its own
         // under the bar (`doc_tab_layouts_layer`). The tab shows the whole
         // file name, so it carries no tooltip.
         let tab_element: Element<'_, Message> = crate::ui::wrap_bar::PosReport::owned(
             format!("DOC_TAB:{idx}"),
             ContextMenu::new(tab_container, move || {
-                doc_tab_context_menu(idx, has_current_path, has_other_drawings)
+                doc_tab_context_menu(idx, tab_id, has_current_path, has_other_drawings)
             }),
         )
         .into();
@@ -5726,6 +6063,20 @@ pub(super) fn doc_tab_bar<'a>(
                 .on_exit(Message::DocTab(DocTabMsg::Hover(None)))
                 // A middle click closes the tab, as in a browser.
                 .on_middle_press(Message::Tab(TabMsg::Close(tab.id)))
+                .into(),
+        );
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    if drop_hover == Some(None) {
+        items.push(
+            container(Space::new().width(3.0).height(km::TAB_H))
+                .style(|theme: &Theme| container::Style {
+                    background: Some(Background::Color(
+                        theme.palette().primary.strong.color,
+                    )),
+                    ..Default::default()
+                })
                 .into(),
         );
     }
@@ -5805,16 +6156,28 @@ pub(super) fn doc_tab_bar<'a>(
             .height(iced::Length::Fixed(km::TAB_H));
         row![stack![empty, strip], menu_btn].align_y(iced::alignment::Vertical::Top)
     };
+    #[cfg(not(target_arch = "wasm32"))]
+    let dropping_here = drop_hover.is_some();
+    #[cfg(target_arch = "wasm32")]
+    let dropping_here = false;
     column![
         container(bar)
             .width(Fill)
-            .style(|theme: &Theme| container::Style {
-                background: Some(Background::Color(chrome::strip(theme))),
+            .style(move |theme: &Theme| container::Style {
+                background: Some(Background::Color(if dropping_here {
+                    chrome::open_panel(theme)
+                } else {
+                    chrome::strip(theme)
+                })),
                 ..Default::default()
             }),
-        container(Space::new().width(Fill).height(km::TAB_LINE)).style(|theme: &Theme| {
+        container(Space::new().width(Fill).height(km::TAB_LINE)).style(move |theme: &Theme| {
             container::Style {
-                background: Some(Background::Color(chrome::surface(theme))),
+                background: Some(Background::Color(if dropping_here {
+                    theme.palette().primary.strong.color
+                } else {
+                    chrome::surface(theme)
+                })),
                 ..Default::default()
             }
         }),
@@ -6225,8 +6588,7 @@ fn start_page_content<'a>(
         Space::new().height(iced::Length::Fixed(52.0)),
     ]
     .spacing(0)
-    .width(Fill)
-    .height(Fill);
+    .width(Fill);
 
     // Collapse side panels one at a time as width shrinks: Tutorials first,
     // then Discussions, Supporters, and Recent Documents last. Without room
@@ -6292,7 +6654,9 @@ fn start_page_content<'a>(
         )
     });
     // With Recent Documents in the middle, New/Open is a narrow column.
-    let welcome = container(content)
+    // Scrolls when a small screen or a large UI scale leaves it too short
+    // (#5312).
+    let welcome = container(scrollable(content).height(Fill))
         .width(if centre && !compact {
             iced::Length::Fixed(welcome_wide_min)
         } else {
@@ -6863,7 +7227,36 @@ fn recent_tiles<'a>(
                 .width(Fill)
                 .height(Fill)
                 .into(),
-            None => crate::ui::icons::themed_secondary(crate::ui::icons::DOC, 28.0),
+            // No preview yet: the document icon over a badge naming the
+            // file type, in the theme's colours; the preview replaces it
+            // once it loads.
+            None => {
+                let kind = path
+                    .extension()
+                    .map(|e| e.to_string_lossy().to_uppercase())
+                    .unwrap_or_default();
+                let icon = crate::ui::icons::themed_secondary(crate::ui::icons::DOC, if large { 44.0 } else { 24.0 });
+                if kind.is_empty() {
+                    icon
+                } else {
+                    let badge = container(text(kind).size(crate::ui::style::text::UI_SMALL))
+                        .padding([1.0, 6.0])
+                        .style(|theme: &Theme| container::Style {
+                            background: Some(Background::Color(crate::ui::style::chrome::surface(theme))),
+                            text_color: Some(crate::ui::style::chrome::text(theme)),
+                            border: Border {
+                                color: crate::ui::style::chrome::border(theme),
+                                width: crate::ui::style::kit_metrics::line(),
+                                radius: 3.0.into(),
+                            },
+                            ..Default::default()
+                        });
+                    column![icon, badge]
+                        .spacing(crate::ui::style::start_metrics::GAP_XS)
+                        .align_x(iced::Center)
+                        .into()
+                }
+            }
         };
         // The padding keeps the picture inside the frame's border line, which
         // a full-size thumbnail otherwise covers (#4886).

@@ -1856,23 +1856,6 @@ impl OpenCADStudio {
                 changes.push((h, ChangeKind::Added));
                 crate::t!("Parcel segment label added.").into_owned()
             }
-            "CREATEGRADINGGROUP" => {
-                let doc = &self.tabs[i].scene.session.document;
-                let members = req.objects[0].clone();
-                let group = next_name(doc, "AECC_GRADING_GROUP", "Grading Group");
-                self.push_undo_snapshot(i, name);
-                let doc = &mut self.tabs[i].scene.session.document;
-                // With gradings the group lists them (all grading from one site); without,
-                // the application's own fresh empty group.
-                let h = if members.is_empty() {
-                    c3d::create::add_grading_group_named(doc, &group)
-                } else {
-                    c3d::create::add_grading_group_with_members(doc, &group, &members)
-                }
-                .map_err(refused)?;
-                changes.push((h, ChangeKind::Added));
-                crate::tf!("Grading group {} created with {} member(s).", group, members.len()).into_owned()
-            }
             _ => return Err(crate::t!("Unknown civil command.").into_owned()),
         };
         self.tabs[i].dirty = true;
@@ -2159,6 +2142,34 @@ impl OpenCADStudio {
                 Err(document::error::DxfError::Parse(message)) => self.command_line.push_error(&message),
                 Err(e) => self.command_line.push_error(&e.to_string()),
                 Ok(()) => {}
+            }
+        }
+        self.tabs[i].dirty = true;
+        self.tabs[i].scene.bump_geometry();
+        self.refresh_properties();
+        iced::Task::none()
+    }
+
+    /// The Style row of the selected surfaces: each TIN, grid or volume
+    /// surface gets the surface style of that name, or a copy of its own.
+    pub(in crate::app) fn write_surface_style(&mut self, value: String) -> iced::Task<crate::app::Message> {
+        if value == crate::entities::civil::new_surface_style_entry() {
+            return self.copy_surface_styles();
+        }
+        let i = self.active_tab;
+        let handles = self.property_target_handles(i);
+        let choices = crate::entities::civil::surface_style_choices(&self.tabs[i].scene.session.document);
+        let Some(style) = choices.iter().find(|s| s.0 == value).map(|s| s.1) else {
+            return iced::Task::none();
+        };
+        self.push_undo_snapshot(i, "PROPERTIES");
+        for h in handles {
+            let doc = &mut self.tabs[i].scene.session.document;
+            if c3d::surface_style(doc, h).is_none_or(|s| s == style) {
+                continue;
+            }
+            if let Err(e) = c3d::set_surface_style(doc, h, style) {
+                self.command_line.push_error(&e.to_string());
             }
         }
         self.tabs[i].dirty = true;

@@ -45,6 +45,8 @@ mod gpu_tests;
 pub mod gpu_upload;
 pub mod hatch_gpu;
 #[cfg(test)]
+mod hatch_dot_tests;
+#[cfg(test)]
 mod hatch_lod_reuse_tests;
 #[cfg(test)]
 mod hatch_tone_tests;
@@ -70,6 +72,11 @@ pub mod wipeout_gpu;
 /// WebGL2.
 pub mod wire_arena;
 pub mod wire_gpu;
+pub mod wire_lod;
+#[cfg(test)]
+mod wire_lod_gpu_tests;
+#[cfg(test)]
+mod wire_lod_tests;
 
 use iced::wgpu;
 use iced::{Rectangle, Size};
@@ -420,6 +427,8 @@ pub struct Pipeline {
     pub gpu_circles: std::sync::Arc<Vec<CircleGpu>>,
     pub gpu_ellipses: std::sync::Arc<Vec<EllipseGpu>>,
     pub gpu_block_wires: std::sync::Arc<Vec<BlockWireGpu>>,
+    /// The levels of detail this view draws its block batches at.
+    pub block_lod: wire_lod::BlockLodChoice,
     /// Persistent per-entity wire instance arena (capability-selected format).
     /// When active, `gpu_wires` is a thin wrapper over this arena's buffers and an
     /// edit patches one entity's slab in place instead of rebuilding every wire.
@@ -523,7 +532,8 @@ pub struct Pipeline {
     pub(in crate::scene) overlay_block_text_gpu: Vec<text_gpu::BlockTextGpu>,
     /// Wipeout masks — solid fills rendered after wires in a separate pass via
     /// the legacy per-primitive `WipeoutGpu` renderer.
-    gpu_wipeouts: Vec<WipeoutGpu>,
+    /// Shared with the other slots of a sheet that show the same wipeouts.
+    gpu_wipeouts: std::sync::Arc<Vec<WipeoutGpu>>,
     /// Per-wipeout draw-time skip flag (Phase 2.3 frustum cull). `true`
     /// when the wipeout's projected AABB sits entirely outside the
     /// viewport rect. Recomputed by `compute_wipeout_lod`.
@@ -643,6 +653,11 @@ pub struct Pipeline {
     /// re-rasterization into a single fullscreen blit. `u64::MAX` = nothing
     /// rendered yet (forces the first frame to render fully).
     pub render_sig: u64,
+    /// The fraction of a pixel (`raster.x/y` bits) the resolve texture was
+    /// drawn at. Once the view rests, a frame is kept only if it was drawn at
+    /// the same fraction as well (`holds_frame`): a pan of the sheet slides a
+    /// viewport's frame by whole pixels while the scene navigates.
+    pub render_origin: [u32; 2],
     /// Set by `prepare` each frame: `true` when this frame's signature matched
     /// `render_sig`, so `render` may skip the geometry passes. Read (never
     /// written) by `render`, which always runs after `prepare` for the frame.
@@ -2218,8 +2233,20 @@ analytic={:.1} regular={:.1} blocks={:.1}",
                         sources.push(generator.source.clone());
                     }
                 }
+                // The outline is drawn as an edge, so it takes the colour the
+                // feature edges get (the edge colour adapted to the background,
+                // through the visual style); the face colour left a light
+                // body's outline white on a white sheet.
+                let edge_base = source
+                    .edge_color
+                    .or_else(|| source.display_color())
+                    .unwrap_or([0.0, 0.0, 0.0, 1.0]);
+                let color = source
+                    .visual_style
+                    .as_ref()
+                    .map_or(edge_base, |style| style.edge_color(edge_base));
                 Some(SilhouetteSourceGroup {
-                    color: source.display_color().unwrap_or([0.0, 0.0, 0.0, 1.0]),
+                    color,
                     sources,
                     instance_buffers,
                 })
@@ -2352,12 +2379,21 @@ analytic={:.1} regular={:.1} blocks={:.1}",
         self.clip_boundary = Some((vbuf, (verts.len() / 2) as u32));
     }
 
-    /// Per-frame visibility refresh for the batched hatch path.
-    /// Combines Phase 3.3 sub-pixel LOD skip with Phase 2.3 frustum
-    /// cull and pushes the resulting 0/1 mask through to the GPU
-    /// `visibility_buffer`. Vertex shader maps 0 → out-of-NDC clip,
-    /// so the rasterizer culls the primitive before any fragment
-    /// runs.
+    /// The layout a block level's bind group is made with: the arena's
+    /// constants and the level's segments. `None` in packed mode, which has
+    /// no levels.
+    pub(in crate::scene) fn block_lod_layout(&self) -> Option<&wgpu::BindGroupLayout> {
+        self.block_wire_mode
+            .uses_storage()
+            .then_some(&self.block_wire_const_bgl)
+    }
+
+    /// Per-frame visibility refresh for the batched hatch path: the
+    /// Phase 2.3 frustum cull and the dot of a fill under 2 px
+    /// ([`hatch_fill_state`]), pushed through to the GPU
+    /// `visibility_buffer`. The vertex shader maps 0 → out-of-NDC clip,
+    /// so the rasterizer culls the primitive before any fragment runs,
+    /// and 2 → the fill's dot.
     pub fn compute_hatch_lod(
         &mut self,
         queue: &wgpu::Queue,
@@ -2382,9 +2418,8 @@ analytic={:.1} regular={:.1} blocks={:.1}",
             return;
         }
         let perf_started = crate::perf::enabled().then(iced::time::Instant::now);
-        let visible = |aabb: [f64; 4]| {
-            !aabb_below_pixel(aabb, view_rot, eye, clip_w, clip_h, 2.0)
-                && !aabb_offscreen(aabb, view_rot, eye, clip_w, clip_h)
+        let visible = |cull: [f64; 4], size: [f64; 4]| {
+            hatch_fill_state(cull, size, view_rot, eye, clip_w, clip_h)
         };
         let instance_count = self.hatch_gpu.update_visibility(queue, visible)
             + self.hatch_translucent_gpu.update_visibility(queue, visible);
@@ -2992,6 +3027,7 @@ analytic={:.1} regular={:.1} blocks={:.1}",
     ) {
         let perf_started = crate::perf::enabled().then(iced::time::Instant::now);
         self.hatch_gpu.upload_preview(device, queue, hatches);
+        self.refresh_slot_hatches(queue, false);
         let elapsed_ms = crate::perf::elapsed_ms(perf_started);
         if elapsed_ms >= 1.0 {
             crate::perf_record!(
@@ -3059,8 +3095,24 @@ analytic={:.1} regular={:.1} blocks={:.1}",
             return false;
         }
         self.hatch_gpu.upload_selection(device, queue, hatches);
+        self.refresh_slot_hatches(queue, true);
         self.cached_selection_hatch_source = Some(std::sync::Arc::clone(hatches));
         true
+    }
+
+    /// The states of the selected (or preview) fills just uploaded, worked
+    /// out for the view the resident fills' were ([`Self::compute_hatch_lod`]):
+    /// the halo rings a fill drawn as a dot, and a tiny fill dragged in a
+    /// preview shows, without a walk over the resident fills. Before the
+    /// first visibility pass, that pass does it.
+    fn refresh_slot_hatches(&mut self, queue: &wgpu::Queue, selected: bool) {
+        let Some(view) = self.hatch_lod_view else {
+            return;
+        };
+        let [clip_w, clip_h] = view.clip;
+        self.hatch_gpu.update_slot_visibility(queue, selected, |cull, size| {
+            hatch_fill_state(cull, size, view.view_rot, view.eye, clip_w, clip_h)
+        });
     }
 
     pub fn upload_wipeouts(
@@ -3074,7 +3126,20 @@ analytic={:.1} regular={:.1} blocks={:.1}",
             .filter(|h| h.boundary.len() >= 3)
             .cloned()
             .collect();
-        self.gpu_wipeouts = WipeoutGpu::from_models(device, queue, &renderable, &self.wipeout_bgl1);
+        self.gpu_wipeouts = std::sync::Arc::new(WipeoutGpu::from_models(device, queue, &renderable, &self.wipeout_bgl1));
+    }
+
+    /// The wipeout buffers this slot draws, for another slot showing the
+    /// same wipeouts (see [`Self::share_wipeouts`]).
+    pub(in crate::scene) fn wipeout_buffers(&self) -> std::sync::Arc<Vec<WipeoutGpu>> {
+        std::sync::Arc::clone(&self.gpu_wipeouts)
+    }
+
+    /// Draw the wipeouts another slot uploaded: each wipeout keeps a large
+    /// boundary record, so a sheet's viewports uploading their own copies of
+    /// one set took tens of megabytes apiece.
+    pub(in crate::scene) fn share_wipeouts(&mut self, shared: std::sync::Arc<Vec<WipeoutGpu>>) {
+        self.gpu_wipeouts = shared;
     }
 
     pub fn upload_images(
@@ -4522,7 +4587,10 @@ analytic={:.1} regular={:.1} blocks={:.1}",
                         });
                         block_black_active = use_black;
                     }
-                    bind_and_draw_block_wire(&mut pass, wire);
+                    match self.block_lod.level_of(wire) {
+                        Some((level, range)) => draw_block_wire_level(&mut pass, wire, level, range),
+                        None => bind_and_draw_block_wire(&mut pass, wire),
+                    }
                 }
                 // Analytical GPU circles (instanced screen-space quads)
                 if self.gpu_circles.iter().chain(&self.gpu_overlay_circles).any(|cg| cg.instance_count > 0) {
@@ -5010,6 +5078,7 @@ analytic={:.1} regular={:.1} blocks={:.1}",
 
     /// Reset every cache key that describes this slot's uploaded content.
     pub fn forget_cached_keys(&mut self) {
+        self.block_lod = Default::default();
         self.wire_highlight_target = None;
         self.wire_highlight_dirty = false;
         self.selected_highlight_gpu_cache = None;
@@ -5133,7 +5202,7 @@ analytic={:.1} regular={:.1} blocks={:.1}",
         self.cached_halo_source = None;
         self.hatch_gpu.clear();
         self.hatch_translucent_gpu.clear();
-        self.gpu_wipeouts.clear();
+        self.gpu_wipeouts = std::sync::Arc::default();
         self.wipeout_skip_flags.clear();
         self.gpu_images.clear();
         self.gpu_point_clouds.clear();
@@ -5176,11 +5245,27 @@ analytic={:.1} regular={:.1} blocks={:.1}",
         // The new resolve texture is empty: back at the very same placement,
         // the viewport must draw again, not blit it (its signature matches).
         self.render_sig = u64::MAX;
+        self.block_lod = Default::default();
         if self.wire_borrowed {
             self.forget_arena_ranges();
         }
         self.give_back_render_targets(device);
         self.targets_released = true;
+    }
+
+    /// Forget the cull ranges and the levels of detail chosen for the last
+    /// frame this slot drew: a level let go since is freed, and the next
+    /// frame that draws the slot culls and chooses again. A slot that draws
+    /// a whole upload, with no arena to cull, keeps it: it holds no level.
+    pub(in crate::scene) fn forget_level_ranges(&mut self) {
+        self.block_lod.forget_chosen();
+        let culls_an_arena = self.wire_borrowed
+            || (self.wire_arena_id != u64::MAX && self.wire_arena_id == self.cached_arena_id);
+        if culls_an_arena {
+            self.gpu_wires = std::sync::Arc::new(Vec::new());
+            self.wire_cull_key = (u64::MAX, u64::MAX, 0, 0);
+            self.wire_cull_view = None;
+        }
     }
 
     /// Forget the draw and highlight ranges this slot holds over an arena it
@@ -5189,6 +5274,7 @@ analytic={:.1} regular={:.1} blocks={:.1}",
     /// owner rebuilt it. The next frame that draws this viewport culls and
     /// tints them again, as a camera change and a new selection do.
     pub(in crate::scene) fn forget_arena_ranges(&mut self) {
+        self.block_lod = Default::default();
         self.gpu_wires = std::sync::Arc::new(Vec::new());
         self.wire_arena_fallback = std::sync::Arc::new(Vec::new());
         self.wire_arena_fallback_kind = None;
@@ -5256,6 +5342,38 @@ analytic={:.1} regular={:.1} blocks={:.1}",
             self.resolve_view = resolve_view;
             self.alloc_size = alloc;
         }
+    }
+
+    /// The size [`Self::ensure_depth_texture`] allocates for a `size` request.
+    pub(in crate::scene) fn target_alloc_size(device: &wgpu::Device, size: Size<u32>) -> Size<u32> {
+        let max_dim = device.limits().max_texture_dimension_2d.max(1);
+        Size::new(
+            round_up_tex(size.width.clamp(1, max_dim), max_dim),
+            round_up_tex(size.height.clamp(1, max_dim), max_dim),
+        )
+    }
+
+    /// Take over `donor`'s render targets, which have the size this slot is
+    /// about to allocate, and give `donor` back the smallest ones. The
+    /// resolve texture holds the donor's last frame, so this slot draws
+    /// again instead of blitting it; the donor does too, should it draw again.
+    fn adopt_render_targets(&mut self, donor: &mut Pipeline, device: &wgpu::Device) {
+        std::mem::swap(&mut self.depth_view, &mut donor.depth_view);
+        std::mem::swap(&mut self.mesh_depth_texture, &mut donor.mesh_depth_texture);
+        std::mem::swap(&mut self.mesh_depth_view, &mut donor.mesh_depth_view);
+        std::mem::swap(&mut self.msaa_view, &mut donor.msaa_view);
+        std::mem::swap(&mut self.resolve_view, &mut donor.resolve_view);
+        std::mem::swap(&mut self.alloc_size, &mut donor.alloc_size);
+        self.wire_highlight_target = None;
+        self.targets_released = false;
+        self.render_sig = u64::MAX;
+        self.rebuild_frame_bind_group(device);
+        self.blit_bind_group = self.resolve_blit_bind_group(device, &self.resolve_view, &self.blit_sampler);
+        // The donor's bind groups still name the views it handed over: point
+        // them at what it holds now before it gives that back.
+        donor.rebuild_frame_bind_group(device);
+        donor.blit_bind_group = donor.resolve_blit_bind_group(device, &donor.resolve_view, &donor.blit_sampler);
+        donor.release_render_targets(device);
     }
 
     pub(in crate::scene) fn prepare_wire_highlight_overlay(
@@ -5639,6 +5757,36 @@ fn parallel_view_ignores_depth(view_rot: glam::Mat4) -> bool {
     along <= across * 1e-6
 }
 
+/// What the hatch pass does with a fill in this view: 0 leaves it out (off
+/// the screen), 1 draws its triangles, 2 draws it as a dot of the pixels its
+/// box covers (under 2 px on screen, where its triangles may miss every
+/// sample of a pixel and the fill would be lost). `cull` is its world-XY box
+/// on Z = 0 (NaN off it: never culled); `size` its XY box when it lies
+/// level, at any height (NaN otherwise): a parallel view shows it at the
+/// same size at any height, a perspective view only measures it on Z = 0.
+pub(super) fn hatch_fill_state(
+    cull: [f64; 4],
+    size: [f64; 4],
+    view_rot: glam::Mat4,
+    eye: glam::DVec3,
+    clip_w: u32,
+    clip_h: u32,
+) -> u32 {
+    if aabb_offscreen(cull, view_rot, eye, clip_w, clip_h) {
+        return 0;
+    }
+    let measured = if cull[0].is_finite() || view_rot.row(3) != glam::Vec4::W {
+        cull
+    } else {
+        size
+    };
+    if aabb_below_pixel(measured, view_rot, eye, clip_w, clip_h, 2.0) {
+        2
+    } else {
+        1
+    }
+}
+
 /// Return `true` when the world-XY AABB's screen-space size is below the
 /// given pixel threshold. Used by LOD passes (hatch skip, etc.) to drop
 /// draw calls that wouldn't contribute a visible pixel.
@@ -5706,6 +5854,8 @@ pub struct GpuLiveBytes {
     pub text_atlas: u64,
     pub wire_arena: u64,
     pub block_geometry: u64,
+    /// Levels of detail of the wire pass: thinned copies drawn far out.
+    pub wire_lod: u64,
     pub wires: u64,
     pub meshes: u64,
     pub images: u64,
@@ -5724,6 +5874,7 @@ impl GpuLiveBytes {
             + self.text_atlas
             + self.wire_arena
             + self.block_geometry
+            + self.wire_lod
             + self.wires
             + self.meshes
             + self.images
@@ -5741,6 +5892,7 @@ impl GpuLiveBytes {
         self.text_atlas += other.text_atlas;
         self.wire_arena += other.wire_arena;
         self.block_geometry += other.block_geometry;
+        self.wire_lod += other.wire_lod;
         self.wires += other.wires;
         self.meshes += other.meshes;
         self.images += other.images;
@@ -5783,6 +5935,7 @@ impl Pipeline {
             .flatten()
         {
             bytes.wire_arena += arena.gpu_bytes(counter);
+            bytes.wire_lod += arena.level_gpu_bytes(counter);
         }
         bytes.wires += counter.wires(&self.gpu_wires)
             + counter.wires(&self.wire_arena_fallback)
@@ -5794,6 +5947,7 @@ impl Pipeline {
             bytes.wires += counter.buffer(&ellipse.instance_buffer);
         }
         bytes.block_geometry += counter.blocks(&self.gpu_block_wires);
+        bytes.wire_lod += counter.block_lods(&self.gpu_block_wires);
         bytes.text += counter.text(&self.text_gpu) + counter.block_text(&self.block_text_gpu);
         for chunks in [
             self.gpu_mesh_batch.as_slice(),
@@ -5810,7 +5964,7 @@ impl Pipeline {
         bytes.point_clouds += self.gpu_point_clouds.gpu_bytes(counter);
         bytes.hatches +=
             self.hatch_gpu.gpu_bytes(counter) + self.hatch_translucent_gpu.gpu_bytes(counter);
-        for wipeout in &self.gpu_wipeouts {
+        for wipeout in self.gpu_wipeouts.iter() {
             bytes.hatches +=
                 counter.buffer(&wipeout.vertex_buffer) + counter.buffer(&wipeout.instance_buffer)
                 + counter.buffer(&wipeout.uniform_buffers[0])
@@ -5911,6 +6065,14 @@ fn gpu_view_budget() -> u64 {
 }
 /// The same under memory pressure.
 const URGENT_IDLE_FRAMES: u64 = 2;
+/// Rendered frames a slot nobody draws keeps its render targets, which are
+/// sized to its viewport and quick to make again (a few milliseconds): only
+/// the frame they hold for a blit is lost, and the slot draws once more on
+/// its way back. The window draws only when something changes, so the
+/// [`SLOT_IDLE_FRAMES`] a slot keeps its uploads can take minutes, and the
+/// targets of a layout left behind (~150 MiB for a full-window slot) would
+/// stay all that time.
+const TARGETS_IDLE_FRAMES: u64 = URGENT_IDLE_FRAMES;
 
 /// What an idle slot gives back ([`idle_release`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -5929,7 +6091,8 @@ enum IdleRelease {
 /// took 0.56-0.77 s a viewport on a sheet of nine. While the device is healthy
 /// it gives back only its render targets; under memory pressure, or once no
 /// layout on screen has left it off the canvas for [`SLOT_IDLE_FRAMES`], it
-/// goes like any other slot.
+/// goes like any other slot. Until then, any idle slot that still holds
+/// render targets gives them back after [`TARGETS_IDLE_FRAMES`].
 fn idle_release(
     idle: u64,
     urgent: bool,
@@ -5943,7 +6106,11 @@ fn idle_release(
         SLOT_IDLE_FRAMES
     };
     if idle < after {
-        IdleRelease::Keep
+        if !urgent && holds_targets && idle >= TARGETS_IDLE_FRAMES {
+            IdleRelease::Targets
+        } else {
+            IdleRelease::Keep
+        }
     } else if off_canvas && !urgent {
         if holds_targets {
             IdleRelease::Targets
@@ -6110,7 +6277,7 @@ impl MultiPipeline {
         let budget = gpu_view_budget();
         // Past the budget, the idle slots that are not kept go after two idle
         // frames instead of 64.
-        let budget_pressure = !urgent
+        let over_budget = !urgent
             && tick
             && self.inners.iter().enumerate().any(|(index, inner)| {
                 !reserved.contains(&index)
@@ -6121,6 +6288,13 @@ impl MultiPipeline {
                         || inner.shadow_full.is_some())
             })
             && self.gpu_live_bytes().total() > budget;
+        // Levels of detail off the screen go before any idle view's arena:
+        // first, and the budget is weighed again without them.
+        if urgent || over_budget {
+            let lod_now = self.lod_now();
+            self.shed_lod_levels(lod_now, 0, reserved);
+        }
+        let budget_pressure = over_budget && self.gpu_live_bytes().total() > budget;
         // Read-only low-memory viewing keeps nothing it does not draw.
         let keep_off_canvas = !crate::scene::Scene::low_memory_viewing();
         let off_canvas: Vec<bool> = self
@@ -6154,11 +6328,10 @@ impl MultiPipeline {
             let inner = &self.inners[index];
             let holds_targets = inner.alloc_size != Size::new(0, 0) || inner.shadow_full.is_some();
             let idle = now.saturating_sub(self.slot_last_used[index]);
-            if let Some(&(_, whole)) = kept_arenas.iter().find(|&&(kept, _)| kept == index) {
-                // Past the first seats, a kept slot holds on to its uploads;
-                // its render targets, sized to the window, are quick to make
-                // again.
-                if !whole && holds_targets && idle >= SLOT_IDLE_FRAMES {
+            if kept_arenas.iter().any(|&(kept, _)| kept == index) {
+                // A kept slot holds on to its uploads; its render targets,
+                // sized to the window, are quick to make again.
+                if holds_targets && idle >= TARGETS_IDLE_FRAMES {
                     self.inners[index].release_render_targets(device);
                     parked += 1;
                 }
@@ -6286,6 +6459,22 @@ impl MultiPipeline {
     }
 }
 
+/// `wire` drawn with the thinned segments of `level` (storage mode): the
+/// arena's constants and placements, the level's vertex `range`.
+fn draw_block_wire_level(
+    pass: &mut wgpu::RenderPass<'_>,
+    wire: &wire_gpu::BlockWireGpu,
+    level: &wire_lod::BlockLevel,
+    (first, count): (u32, u32),
+) {
+    pass.set_bind_group(1, level.bind_group.as_ref(), &[wire.const_offset]);
+    pass.set_vertex_buffer(0, wire.arena.instance_buffer.slice(..));
+    pass.draw(
+        first..first + count,
+        wire.first_instance..wire.first_instance + wire.instance_count,
+    );
+}
+
 /// Bind one block-wire batch and draw it.
 ///
 /// The two pipeline modes lay the vertex slots out differently — packed puts
@@ -6294,7 +6483,8 @@ impl MultiPipeline {
 /// 0. Both draw loops go through here so they cannot drift apart.
 /// Many definitions share one arena, so the batch addresses its own slice of
 /// it: a dynamic offset for its constants, `first_vertex` for its segments and
-/// `first_instance` for its placements.
+/// `first_instance` for its placements. A batch drawn at a level of detail
+/// goes through `draw_block_wire_level` instead.
 fn bind_and_draw_block_wire(pass: &mut wgpu::RenderPass<'_>, wire: &wire_gpu::BlockWireGpu) {
     let arena = wire.arena.as_ref();
     pass.set_bind_group(1, arena.bind_group.as_ref(), &[wire.const_offset]);
@@ -6542,6 +6732,8 @@ pub struct MultiPipeline {
     >,
     /// Arenas built ahead on a worker (see [`ArenaPool`]).
     pub arena_pool: ArenaPool,
+    /// Builds the views' levels of detail off the render path.
+    pub wire_lod: wire_lod::LevelPool,
 }
 
 /// Wire content a viewport will draw before long (a sheet prepared after the
@@ -6818,6 +7010,8 @@ fn duplicate_analytic(
                     instance_buffer: copy(&gpu.arena.instance_buffer)?,
                     bind_group: std::sync::Arc::clone(&gpu.arena.bind_group),
                     bytes: gpu.arena.bytes,
+                    // Same records, own placements: the same levels.
+                    lod: gpu.arena.lod.clone(),
                 });
                 arenas.insert(key, std::sync::Arc::clone(&arena));
                 arena
@@ -6890,6 +7084,97 @@ impl MultiPipeline {
                     self.inners.len()
                 );
             }
+        }
+    }
+
+    /// The moment levels of detail are drawn and judged at in this frame
+    /// (after [`Self::resolve_slots`] counted it).
+    pub(crate) fn lod_now(&self) -> wire_lod::Now {
+        wire_lod::Now::at_frame(self.slot_clock)
+    }
+
+    /// Let go of the levels of detail off the screen in frame `now` and not
+    /// drawn for `idle` milliseconds (0: every one off the screen), in every
+    /// slot's base and block arenas. A slot drawn neither in this frame nor
+    /// the one before (other widgets may still draw theirs in this frame)
+    /// then forgets the ranges and levels it held over them, so that the
+    /// memory of a level let go (or put out to make room) is freed; it culls
+    /// and chooses again before it draws. Whether any went.
+    pub(crate) fn shed_lod_levels(
+        &mut self,
+        now: wire_lod::Now,
+        idle: u64,
+        reserved: &[usize],
+    ) -> bool {
+        // Idle levels a slot that keeps its frame shows stay: a window not
+        // drawn for a while (another window drew the frames) shows them on
+        // its next frame. Memory pressure (no idle time) lets them go too.
+        let retained: rustc_hash::FxHashSet<u64> = if idle == 0 {
+            Default::default()
+        } else {
+            self.inners
+                .iter()
+                .filter(|inner| !inner.targets_released)
+                .flat_map(|inner| inner.block_lod.chosen_ids())
+                .collect()
+        };
+        let mut shed = false;
+        for inner in &mut self.inners {
+            if let Some(arena) = inner.wire_arena.as_mut() {
+                shed |= arena.shed_levels(now, idle, &retained);
+            }
+            for lod in wire_lod::block_lods(&inner.gpu_block_wires) {
+                shed |= lod.shed(now, idle, &retained);
+            }
+        }
+        if shed {
+            let clock = self.slot_clock;
+            for (index, inner) in self.inners.iter_mut().enumerate() {
+                let idle_frames = clock.saturating_sub(self.slot_last_used[index]);
+                if !reserved.contains(&index) && idle_frames >= URGENT_IDLE_FRAMES {
+                    inner.forget_level_ranges();
+                }
+            }
+        }
+        shed
+    }
+
+    /// Before `slot` allocates render targets for `size`, hand it those of a
+    /// slot of the same scene that holds them at that size and that no
+    /// widget has drawn this frame: the layout just left. Its slot would give
+    /// them back two frames later ([`TARGETS_IDLE_FRAMES`]); until then a
+    /// return to a sheet held a full-window set twice (~160 MiB each).
+    pub(in crate::scene) fn adopt_idle_targets(
+        &mut self,
+        device: &wgpu::Device,
+        slot: usize,
+        size: Size<u32>,
+        owner: &std::sync::Weak<()>,
+    ) {
+        let want = Pipeline::target_alloc_size(device, size);
+        let recipient = &self.inners[slot];
+        // Only sizes worth moving: the smallest are what a parked slot holds.
+        if recipient.alloc_size == want || want.width.max(want.height) <= 128 {
+            return;
+        }
+        let now = self.slot_clock;
+        let format = recipient.surface_format;
+        let donor = self.inners.iter().enumerate().position(|(index, inner)| {
+            index != slot
+                && self.slot_last_used[index] < now
+                && inner.alloc_size == want
+                && inner.surface_format == format
+                && inner.slot_owner.ptr_eq(owner)
+        });
+        if let Some(donor) = donor {
+            let (recipient, donor) = if slot < donor {
+                let (low, high) = self.inners.split_at_mut(donor);
+                (&mut low[slot], &mut high[0])
+            } else {
+                let (low, high) = self.inners.split_at_mut(slot);
+                (&mut high[0], &mut low[donor])
+            };
+            recipient.adopt_render_targets(donor, device);
         }
     }
 
@@ -7256,6 +7541,7 @@ impl MultiPipeline {
             text_atlas: None,
             analytic_base: None,
             arena_pool: ArenaPool::default(),
+            wire_lod: wire_lod::LevelPool::default(),
         }
     }
 }
@@ -7287,6 +7573,7 @@ impl iced::widget::shader::Pipeline for MultiPipeline {
             text_atlas: None,
             analytic_base: None,
             arena_pool: ArenaPool::default(),
+            wire_lod: wire_lod::LevelPool::default(),
         }
     }
 }
